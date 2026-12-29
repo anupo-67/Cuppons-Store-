@@ -781,13 +781,44 @@ def mix_order(prods) -> list:
     return out + sorted((p for p in prods if p["stock"] <= 0), key=az)
 
 
+def _product_token(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def product_callback(action: str, key: str, qty: int | None = None) -> str:
+    """Keep existing callbacks when they fit Telegram's 64-byte UTF-8 limit."""
+    suffix = "" if qty is None else f":{qty}"
+    data = f"{action}:{key}{suffix}"
+    if len(data.encode()) <= 64:
+        return data
+    return f"{action}~:{_product_token(key)}{suffix}"
+
+
+def _button_key(target: str, catalog: dict) -> str | None:
+    """Resolve action:key or action~:token after removing any quantity suffix."""
+    action, _, ref = target.partition(":")
+    if not action.endswith("~"):
+        return ref
+    # Resolve from current keys so old messages survive restarts and catalog reordering.
+    matches = [k for k in catalog if _product_token(k) == ref]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def _button_listing(target: str):
+    action, _, ref = target.partition(":")
+    if not action.endswith("~"):
+        return await stock.lookup(db, get_products, ref, force=False)
+    products = await get_products()
+    return products.get(_button_key(target, products))
+
+
 def shop_item_btn(p: dict, linear: bool):
     """Green = in stock, red = sold out. Label: 'Name (stock)'. Linear view also shows the rupee price."""
     bid = brand_id(p) if CE["on"] else None
     name = short(p["name"], 34 if linear else 22)
     if p["stock"] > 0:
         label = f"{name} · {usdt(unit_price(p))} ({p['stock']:,})" if linear else f"{name} ({p['stock']:,})"
-        return btn(label, f"p:{p['key']}", "success", icon=bid or "shop")
+        return btn(label, product_callback("p", p["key"]), "success", icon=bid or "shop")
     return btn(f"{name} · Sold out" if linear else f"{name} (0)", "oos", "danger", icon=bid or "warning")
 
 
@@ -1101,13 +1132,14 @@ def product_screen(p: dict, n: int, uid: int):
     chips = [q for q in QTY_CHIPS if q <= mx]
     if mx not in chips:
         chips.append(mx)  # last chip = the per-order maximum
-    chips = [nb(str(q), f"q:{key}:{q}") for q in chips]
+    chips = [nb(str(q), product_callback("q", key, q)) for q in chips]
     rows = [chips[i:i + 4] for i in range(0, len(chips), 4)]
-    rows.append([sb("product", "custom", f"pcq:{key}", "success")])
+    rows.append([sb("product", "custom", product_callback("pcq", key), "success")])
     off = ALERTS_OFF.get(uid, False)
-    rows.append([sb("product", "alerts_on", f"pal:{key}", "primary") if off else sb("product", "alerts_off", f"pal:{key}", "danger")])
+    rows.append([sb("product", "alerts_on" if off else "alerts_off", product_callback("pal", key),
+                    "primary" if off else "danger")])
     if HOWTO.get(key):  # guide / terms the admin wrote for this product
-        rows.append([sb("product", "howto", f"hu:{key}:1")])
+        rows.append([sb("product", "howto", product_callback("hu", key, 1))])
     rows.append(nav(product_back({}, p, uid))[:1])  # just "Back", like the reference
     return tidy(text), kb(*rows)
 
@@ -1120,14 +1152,13 @@ async def render_product(cb: CallbackQuery, p: dict, uid: int, n: int = 1):
     await show(cb, t, k, photo)
 
 
-@router.callback_query(F.data.startswith("p:"))
+@router.callback_query(F.data.startswith(("p:", "p~:")))
 async def cb_product(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    key = cb.data[2:]
-    prods = await _products_or_error(cb, key)
+    prods = await _products_or_error(cb, cb.data.partition(":")[2])
     if prods is None:
         return
-    p = prods.get(key)
+    p = prods.get(_button_key(cb.data, prods))
     if not p:
         await cb.answer()
         await show(cb, S.render("unavailable", C.BOT_NAME), kb(nav("shop")))
@@ -1135,18 +1166,18 @@ async def cb_product(cb: CallbackQuery, state: FSMContext):
     if p["stock"] <= 0:
         return await cb.answer("Sold out right now.", show_alert=True)
     await cb.answer()
-    track(cb.from_user.id, "product_view", product_key=key)
+    track(cb.from_user.id, "product_view", product_key=p["key"])
     await render_product(cb, p, cb.from_user.id)
 
 
-@router.callback_query(F.data.startswith(("pq:", "qs:", "cq:")))  # qs:/cq: = buttons on older messages
+@router.callback_query(F.data.startswith(("pq:", "pq~:", "qs:", "cq:")))  # qs:/cq: = buttons on older messages
 async def cb_product_qty(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    key, n = cb.data.split(":", 1)[1].rsplit(":", 1)
-    prods = await _products_or_error(cb, key)
+    target, n = cb.data.rsplit(":", 1)
+    prods = await _products_or_error(cb, target.partition(":")[2])
     if prods is None:
         return
-    p = prods.get(key)
+    p = prods.get(_button_key(target, prods))
     if not p or p["stock"] <= 0:
         return await cb.answer("Unavailable", show_alert=True)
     await cb.answer()
@@ -1157,17 +1188,18 @@ class PqState(StatesGroup):
     value = State()
 
 
-@router.callback_query(F.data.startswith("pcq:"))
+@router.callback_query(F.data.startswith(("pcq:", "pcq~:")))
 async def cb_custom_qty(cb: CallbackQuery, state: FSMContext):
-    key = cb.data[4:]
-    prods = await _products_or_error(cb, key)
+    prods = await _products_or_error(cb, cb.data.partition(":")[2])
     if prods is None:
         return
+    key = _button_key(cb.data, prods)
     p = prods.get(key)
     if not p or p["stock"] <= 0:
         return await cb.answer("Unavailable", show_alert=True)
     await cb.answer()
-    await ask(cb, state, PqState.value, tidy(S.render("qty_ask", C.BOT_NAME, name=esc(nice(p["name"])), max=quantity_selector_max(p))), f"p:{key}", key=key)
+    prompt = tidy(S.render("qty_ask", C.BOT_NAME, name=esc(nice(p["name"])), max=quantity_selector_max(p)))
+    await ask(cb, state, PqState.value, prompt, product_callback("p", key), key=key)
 
 
 @router.message(PqState.value)
@@ -1189,10 +1221,9 @@ async def msg_custom_qty(m: Message, state: FSMContext, dbuser: dict):
     await answer_in(m, state, t, k)
 
 
-@router.callback_query(F.data.startswith("pal:"))
+@router.callback_query(F.data.startswith(("pal:", "pal~:")))
 async def cb_product_alerts(cb: CallbackQuery):
     """Start / Stop Alerts button on the product page (the same switch as the Stop Alerts button under alerts)."""
-    key = cb.data[4:]
     uid = cb.from_user.id
     off = not ALERTS_OFF.get(uid, False)
     try:
@@ -1202,7 +1233,7 @@ async def cb_product_alerts(cb: CallbackQuery):
         return await cb.answer("Please try again.", show_alert=True)
     ALERTS_OFF[uid] = off
     await cb.answer(S.label("alerts_stopped", "on") if not off else S.label("alerts_resumed", "off"))
-    p = await stock.lookup(db, get_products, key, force=False)
+    p = await _button_listing(cb.data)
     if p and p["stock"] > 0:
         await render_product(cb, p, uid)
 
@@ -1291,7 +1322,7 @@ def confirm_view(user: dict, p: dict, qty: int, used=Decimal(0)):
         return terms_view(p, qty, user["tg_id"])
     est = pricing.total(p, qty, markup)
     bal = Decimal(user["balance"])
-    back = nav(f"pq:{p['key']}:{qty}")
+    back = nav(product_callback("pq", p["key"], qty))
     v = dict(brand=brand_tag(p), name=esc(nice(p["name"])), qty=qty, total=both(est), balance=rs(bal, up=False))
     if bal >= est:
         text = S.render("confirm", C.BOT_NAME, after=rs(bal - est + used, up=False), **v)
@@ -1302,11 +1333,11 @@ def confirm_view(user: dict, p: dict, qty: int, used=Decimal(0)):
     return text.replace("\n ", "\n").replace("<blockquote> ", "<blockquote>").strip(), k
 
 
-@router.callback_query(F.data.startswith("q:"))
+@router.callback_query(F.data.startswith(("q:", "q~:")))
 async def cb_qty(cb: CallbackQuery, dbuser: dict, state: FSMContext):
     await state.clear()
-    key, qty = cb.data[2:].rsplit(":", 1)
-    p = await stock.lookup(db, get_products, key, force=False)  # cached: no supplier call on a tap. The Confirm / Pay step re-checks the live stock.
+    target, qty = cb.data.rsplit(":", 1)
+    p = await _button_listing(target)  # Confirm / Pay re-checks live stock.
     qty = int(qty)
     if p and p["stock"] > 0 and qty >= 1 and qty > p["stock"]:  # picked more than is in stock: popup, the page stays as it is
         return await cb.answer(_plain(S.render("qty_over", C.BOT_NAME, n=f"{p['stock']:,}"))[:190], show_alert=True)
@@ -1332,18 +1363,21 @@ def terms_view(p: dict, qty: int, uid: int):
     text = (f"\U0001F4CB <b>Terms of Service</b>\n\n{RULE}\n{checkout_terms(p)}\n{RULE}\n\n"
             f"<blockquote>{brand_tag(p)} {esc(nice(p['name']))} × {qty}\nTotal  <b>{both(est)}</b></blockquote>\n"
             "Tap <b>I Agree — Pay Now</b> to confirm.")
-    k = kb([btn("I Agree — Pay Now", quote_button(uid, p, qty, est), "success", icon="check")], nav(f"pq:{key}:{qty}"))
+    k = kb([btn("I Agree — Pay Now", quote_button(uid, p, qty, est), "success", icon="check")],
+           nav(product_callback("pq", key, qty)))
     return text.replace("\n ", "\n").replace("<blockquote> ", "<blockquote>").strip(), k
 
 
-@router.callback_query(F.data.startswith("hu:"))
+@router.callback_query(F.data.startswith(("hu:", "hu~:")))
 async def cb_howto_user(cb: CallbackQuery):
-    key, n = cb.data[3:].rsplit(":", 1)
+    target, n = cb.data.rsplit(":", 1)
+    key = _button_key(target, HOWTO)
     g = HOWTO.get(key)
     if not g:
         return await cb.answer("No guide for this product.", show_alert=True)
     await cb.answer()
-    await show(cb, f"\U0001F4D6 <b>How to Use</b>\n\n{g}", kb(nav(f"pq:{key}:{n}")), KEEP)
+    back = product_callback("pq", key, int(n) if n.isdigit() else 1)
+    await show(cb, f"\U0001F4D6 <b>How to Use</b>\n\n{g}", kb(nav(back)), KEEP)
 
 
 # ───────────────────────── 7-9. purchase → success → delivery ─────────────────────────
@@ -1451,7 +1485,7 @@ async def cb_buy(cb: CallbackQuery, dbuser: dict):
         if held != quoted or held <= 0 or terms != checkout_terms(p):
             _quotes.pop(token, None)
             return await show(cb, "Price or terms changed. Review the product before paying.",
-                              kb([btn("Review product", f"pq:{key}:{qty}")], nav()), KEEP)
+                              kb([btn("Review product", product_callback("pq", key, qty))], nav()), KEEP)
         if _quotes.pop(token, None) is None:
             return
         order_id = f"CH{datetime.now(timezone.utc):%y%m%d}{uuid.uuid4().hex[:12].upper()}"
@@ -4678,12 +4712,12 @@ def _alert_content(sid: str, p: dict, **extra):
     text = tidy(S.render(sid, C.BOT_NAME, brand=brand_tag(p), name=esc(nice(p["name"])), price=rs(unit_price(p)),
                          stock=f"{p['stock']:,}", max=qty_limit(p), **extra))
     if sid == "alert_stock":  # like CupponHub: green "Buy <product>" with the product logo, red "Stop Alerts"
-        mk = kb([sb(sid, "buy", f"p:{p['key']}", "success", icon=(brand_id(p) or None), name=short(nice(p["name"]), 40),
+        mk = kb([sb(sid, "buy", product_callback("p", p["key"]), "success", icon=(brand_id(p) or None), name=short(nice(p["name"]), 40),
                     price=rs(unit_price(p)), total=f"{p['stock']:,}")],
                 [stop_btn(sid)])
     else:
         logo = brand_id(p) if T.chatgpt_brand(p) and S.icon_is_on(sid, "buy") else None
-        mk = kb([sb(sid, "buy", f"p:{p['key']}", "primary", icon=logo)],
+        mk = kb([sb(sid, "buy", product_callback("p", p["key"]), "primary", icon=logo)],
                 [sb(sid, "shop", "shop")] if sid != "alert_restock" else None,  # restock alert: only the Buy button
                 [stop_btn(sid)])
     return text, mk
