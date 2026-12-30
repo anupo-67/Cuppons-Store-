@@ -591,8 +591,70 @@ async def r_user(x, uid: int):
                 f'<a class="btn g s" href="{deposit_url(x, view="payments", uid=uid)}">All transactions {ic("arrow")}</a></div>'
                 f'<div class="dep-caption"><b>{dep_amount(credits.amount)}</b><span>{e(D.TZ)}</span></div>'
                 + deposit_table(x, credits.rows[:5])) if credits is not None else deposit_table(x, None)
-    return (head(f'<span class="av" style="{avatar_bg(uid)};width:44px;height:44px;font-size:16px">{initials(u["first_name"] or uid)}</span>{name} {badge}', sub, ban)
+    prices = (f'<a class="btn" href="{x.p}/users/{uid}/prices">Special prices'
+              f' · {len(u.get("product_prices") or {})}</a>')
+    return (head(f'<span class="av" style="{avatar_bg(uid)};width:44px;height:44px;font-size:16px">{initials(u["first_name"] or uid)}</span>{name} {badge}', sub,
+                 f'<div class="row">{prices}{ban}</div>')
             + cards + activity + f'<div style="margin-top:14px">{bal}</div>{msg}{hist}<h2>Recent orders</h2>{table(["Order", "Product", "Qty", "Status", "Amount", "Date"], orows, "No orders yet")}')
+
+
+async def _account_floors(x, products):
+    # Private costs stay inside the authenticated admin view and SQL checkout.
+    private = [k for p in products.values() for k in (p["key"], *p.get("_aliases", ())) if stock.local(k)]
+    costs = {}
+    if private:
+        rows = await stock.listings(x.db, admin=True)
+        costs = {r["key"]: Decimal(str(r["cost"])) for r in rows}
+    floors = {}
+    for k, p in products.items():
+        value = costs.get(k) if stock.local(k) else p.get("_supplier", p)["price"]
+        aliases = p.get("_aliases", ())
+        if value is None or (value <= 0 and not stock.local(k)) or any(a not in costs for a in aliases):
+            continue
+        floors[k] = max(SIX, pricing.floor(max([value] + [costs[a] for a in aliases])))
+    return floors
+
+
+async def r_user_prices(x, u):
+    uid = u["tg_id"]
+    back = f'<a href="{x.p}/users/{uid}">‹ {e(u.get("first_name") or "User")}</a> · ID <code>{uid}</code>'
+    title = head("Special prices", back)
+    if "product_prices" not in u:
+        return title + '<p>Run <code>upgrade_v66.sql</code> in Supabase to enable special prices.</p>'
+    saved = u["product_prices"]
+    try:
+        products = await x.get_products()
+        floors = await _account_floors(x, products)
+    except Exception:
+        return title + '<p>Could not load prices. Try again shortly.</p>'
+    rows = []
+    for key in sorted(products.keys() | saved.keys(), key=lambda k: (k not in saved, products.get(k, {}).get("name", k).casefold())):
+        p = products.get(key)
+        old = saved.get(key, "")
+        current = credit_usdt(pricing.total(p, 1, x.markup)) if p else "Unavailable"
+        minimum = floors.get(key)
+        label = "Special price" if old else "Store price"
+        amount = credit_usdt(old) if old else current
+        if old and (minimum is None or Decimal(old) < minimum):
+            label = "Review price"
+        metrics = (f'<div class="price-source">Store price <b>{current}</b> · Minimum '
+                   f'<b>{credit_usdt(minimum) if minimum else "Unavailable"}</b></div>')
+        edit = (f'<input type="number" inputmode="decimal" aria-label="Unit price in USDT" name="value" '
+                f'min="{minimum:f}" max="99999999.999999" step="0.000001" value="{e(old)}" '
+                'placeholder="USDT per item" required><button class="btn" name="action" value="save">Save price</button>'
+                if minimum else "")
+        reset = '<button class="btn g" name="action" value="reset" formnovalidate>Reset</button>' if old else ""
+        rows.append(f'<article class="price-item"><details><summary>{person(p["name"] if p else "Unlisted product", e(key), key)}'
+                    f'<span class="price-brief">{amount}<small>{label}</small></span>{ic("right")}</summary>'
+                    f'<div class="price-edit">{metrics}<form method="post" class="price-form" action="{x.p}/users/{uid}/prices">'
+                    f'{hidden(x.csrf, key=key, previous=old)}{edit}{reset}</form></div></details></article>')
+    count = "1 custom price" if len(saved) == 1 else f"{len(saved)} custom prices"
+    return (title + f'<h2>{count}</h2>'
+            '<p class="mu">Set a fixed USDT price per item for this account across the bot, website and reseller API. '
+            'Reseller discounts and referral credits do not stack. Reset restores normal pricing.</p>'
+            '<input type="search" id="price-search" aria-label="Find a product" placeholder="Search by product name or key">'
+            '<p id="price-empty" hidden>No matching products.</p><div class="price-list">'
+            + ("".join(rows) or '<p>No products available.</p>') + '</div>')
 
 
 def order_summary(x, order):
@@ -1793,6 +1855,49 @@ def setup(app: web.Application, ctx):
             raise web.HTTPNotFound()
         return render(request, x, "User", await r_user(x, uid), "users")
 
+    async def user_prices(request, x, form):
+        try:
+            uid = int(request.match_info["uid"])
+        except ValueError:
+            raise web.HTTPNotFound()
+        u = await x.db.get_user(uid)
+        if not u:
+            raise web.HTTPNotFound()
+        if request.method == "GET":
+            return render(request, x, "Special prices", await r_user_prices(x, u), "users")
+        path = f"/users/{uid}/prices"
+        if "product_prices" not in u:
+            flash_redirect(path, "Run upgrade_v66.sql in Supabase first.", False)
+        key, action = form.get("key", ""), form.get("action")
+        old = u["product_prices"].get(key)
+        if not key or form.get("previous") != str(old or ""):
+            flash_redirect(path, "Price changed. Reload and try again.", False)
+        price = None
+        if action == "save":
+            raw = form.get("value", "").strip()
+            if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,6})?", raw) or Decimal(raw) <= 0:
+                flash_redirect(path, "Enter a positive USDT price with up to six decimals.", False)
+            price = Decimal(raw)
+            try:
+                p = (await x.get_products(force=True)).get(key)
+                minimum = (await _account_floors(x, {key: p})).get(key) if p else None
+            except Exception:
+                minimum = None
+            if not minimum:
+                flash_redirect(path, "Could not verify the product cost. No changes saved.", False)
+            if price < minimum:
+                flash_redirect(path, f"Minimum price is {credit_usdt(minimum)} including the margin.", False)
+        elif action != "reset" or old is None:
+            flash_redirect(path, "Choose an existing price to reset.", False)
+        try:
+            await x.db._req("POST", "/rpc/set_user_price", body=dict(
+                p_uid=uid, p_key=key, p_price=price, p_previous=old))
+        except DBError as ex:
+            if "price_changed" in str(ex):
+                flash_redirect(path, "Price changed. Reload and try again.", False)
+            raise
+        flash_redirect(path, f"Saved {credit_usdt(price)} per item." if price else "Default pricing restored.")
+
     async def h_orders(request, x, form):
         return render(request, x, "Orders", await r_orders(x, request.query.get("status", ""), request.query.get("q", ""), pgn(request)), "orders")
 
@@ -2110,11 +2215,11 @@ def setup(app: web.Application, ctx):
     R.add_post(P + "/login", login_post)
     R.add_post(P + "/logout", authed(logout))
     R.add_post(P + "/source/upload", authed(p_source_upload, upload=True))
-    for path, fn in [("", h_dash), ("/", h_dash), ("/users", h_users), ("/users/{uid}", h_user), ("/orders", h_orders), ("/deposits", h_deposits),
+    for path, fn in [("", h_dash), ("/", h_dash), ("/users", h_users), ("/users/{uid}", h_user), ("/users/{uid}/prices", user_prices), ("/orders", h_orders), ("/deposits", h_deposits),
                      ("/source", h_source), ("/inventory", h_inventory), ("/pricing", h_pricing), ("/settings", h_settings), ("/screens", h_screens), ("/screens/{sid}", h_screens), ("/promos", h_promos),
                      ("/broadcast", h_broadcast), ("/broadcast/alerts", h_product_alerts), ("/audit", h_audit)]:
         R.add_get(P + path, authed(fn))
-    for path, fn in [("/users/{uid}/balance", p_balance), ("/users/{uid}/ban", p_ban), ("/source", p_source), ("/inventory", p_inventory), ("/pricing/rate", p_rate), ("/pricing/markup", p_markup),
+    for path, fn in [("/users/{uid}/prices", user_prices), ("/users/{uid}/balance", p_balance), ("/users/{uid}/ban", p_ban), ("/source", p_source), ("/inventory", p_inventory), ("/pricing/rate", p_rate), ("/pricing/markup", p_markup),
                      ("/pricing/product", p_prod), ("/pricing/product/del", p_prod_del), ("/settings", p_settings), ("/screens/{sid}", p_screen),
                      ("/screens/{sid}/reset", p_screen_reset), ("/promos/new", p_promo_new), ("/promos/{code}/toggle", p_promo_toggle),
                      ("/promos/{code}/delete", p_promo_del), ("/broadcast", p_broadcast),

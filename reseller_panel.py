@@ -153,9 +153,12 @@ class Panel:
 
     async def products(self, request):
         products = []
+        user = await api.ctx.db.get_user(request[USER])
         for p in await api.catalog():
+            if api.pricing.blocked(p, user):
+                continue
             brand = theme.simpleicons_slug(p)
-            products.append(dict(api.product_json(p), brand=brand if brand in BRANDS else None))
+            products.append(dict(api.product_json(p, user), brand=brand if brand in BRANDS else None))
         return api._json({"products": products})
 
     async def quote(self, request):
@@ -164,7 +167,7 @@ class Panel:
         if not isinstance(key, str) or not key or type(qty) is not int or qty < 1:
             raise api.ApiError(422, "invalid_request", "Select a product and a positive whole quantity.")
         p = await api.purchase_product(key, qty)
-        total = api.total_for(p, qty)
+        total = api.total_for(p, qty, await api.ctx.db.get_user(request[USER]))
         quotes = request[SESSION].quotes
         if len(quotes) >= 20:
             quotes.pop(next(iter(quotes)))

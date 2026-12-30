@@ -39,6 +39,18 @@ class StoreTests(AioHTTPTestCase):
             "signup", {"name": name, "email": name + "@example.invalid", "password": "sample-only"}
         )
 
+    async def test_signed_in_catalog_only_uses_own_prices(self):
+        async def price():
+            return next(p["usd"] for p in (await self.get("products"))["products"] if p["key"] == "0")
+        normal = await price()
+        await self.signup()
+        store.ctx.db.users[-1]["product_prices"] = {"0":"5.333333"}
+        self.assertEqual(await price(), 5.333333)
+        await self.post("logout", {})
+        self.assertEqual(await price(), normal)
+        await self.signup("second")
+        self.assertEqual(await price(), normal)
+
     async def test_password_recovery(self):
         await self.signup()
         email = "test@example.invalid"

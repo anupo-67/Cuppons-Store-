@@ -131,6 +131,31 @@ class PanelTests(AioHTTPTestCase):
         self.assertEqual(prices["1"], "6.8")
         self.assertEqual(prices["0"], "5.0898")
 
+    async def test_personal_price_in_api_and_panel(self):
+        await self.login()
+        user = self.db.get_user.return_value
+        user["product_prices"] = {"0": "5.37"}
+        result = await self.client.get("/api/v1/products", headers={"X-API-Key":self.key})
+        self.assertIn("no-store", result.headers["Cache-Control"])
+        for body in (await result.json(), await self.call("/products")):
+            self.assertEqual(next(p["price_usd"] for p in body["products"] if p["key"] == "0"), "5.37")
+        quote = await self.call("/quote", {"product":"0","quantity":2})
+        self.assertEqual(quote["total"], "10.74")
+        user["product_prices"]["0"] = "5.49"
+        await self.call("/purchase", {"ref":quote["ref"]}, status=409)
+        self.db.reserve.assert_not_awaited()
+        user["product_prices"]["0"] = "1.23"
+        await self.call("/quote", {"product":"0","quantity":2}, status=409)
+        self.assertNotIn("0", [p["key"] for p in (await self.call("/products"))["products"]])
+        user["product_prices"]["0"] = "5.37"
+        self.db.reserve.return_value = {"created":True}
+        api.ctx.supplier.purchase.side_effect = demo.purchase
+        self.db.settle.return_value = {"order":dict(tg_id=UID, quantity=2, product_key="0", order_id="AP1",
+                status="completed", charged="10.74", items=["one","two"])}
+        result = await self.call("/purchase", {"ref":quote["ref"]})
+        self.assertEqual(result["order"]["total_usd"], "10.74")
+        self.assertEqual(self.db.settle.await_args.kwargs["charge"], Decimal("10.74"))
+
     async def test_confirm_and_replay_same_wallet_order(self):
         await self.login()
         quote = await self.call("/quote", {"product":"0","quantity":2})

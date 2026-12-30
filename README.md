@@ -1,8 +1,18 @@
-# Cuppon's Store v61 — Telegram bot and storefront
+# Cuppon's Store — Telegram bot and storefront
 
 Manage your own digital products in **Admin → My products** or use /stock in a private Telegram chat. [V61 setup and inventory guide](V61.md) covers direct delivery, stock alerts and optional reseller access.
 
 The dark storefront shows up to five in-stock subscriptions with their catalog prices. Select a card for details, or swipe to compare plans on mobile. The web wallet supports Razorpay UPI and Binance Pay. React and Motion add an animated storefront, cart feedback and payment transitions. The compiled browser assets are included.
+
+## Special prices for one account
+
+For an existing v65 database, run [upgrade_v66.sql](upgrade_v66.sql) once in the Supabase SQL Editor. Earlier installations should apply the missing numbered upgrades through v65 first. Fresh installations use [schema.sql](schema.sql). Until v66 is installed, checkout keeps using the previous pricing functions.
+
+In **Web Admin → Users**, open the account, choose **Special prices**, search for a product and save its USDT unit price (up to six decimal places). **Reset** restores the normal rate. The same account gets that price in Telegram, on the signed-in website and on eligible reseller API and panel products. A separate website wallet has separate prices. Public listings and other accounts keep their usual rates.
+
+The fixed price replaces discounts for that item. Referral credit remains available on normal purchases. Set accurate costs for your own stock. The minimum is cost plus the configured API minimum margin, with a floor of zero percent. Checkout checks the latest available cost before purchase. If the supplier reports an unsafe cost after accepting the order, the order goes to manual review.
+
+## Upgrading older installations to v61
 
 | Current Supabase setup | Run in the SQL Editor before deploying |
 | --- | --- |

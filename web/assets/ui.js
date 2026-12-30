@@ -128,7 +128,10 @@ export async function api(path, body) {
     clearTimeout(timeout);
   }
   if (!response.ok || !data.ok) {
-    if (data.login) setUser(null);
+    if (data.login && state.me) {
+      setUser(null);
+      actions.accountCatalog();
+    }
     throw Object.assign(new Error(data.error || 'Please try again.'), { data, status: response.status });
   }
   return data;

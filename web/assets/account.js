@@ -54,6 +54,7 @@ async function requireUser(next) {
 async function signedIn(next, version) {
   const { me } = await api('/me');
   setUser(me);
+  await actions.accountCatalog();
   if (version !== current()) return;
   close();
   toast('Signed in');
@@ -363,6 +364,7 @@ Object.assign(actions, {
   async logout() {
     await api('/logout', {});
     setUser(null);
+    await actions.accountCatalog();
     close();
     toast('Signed out');
   },

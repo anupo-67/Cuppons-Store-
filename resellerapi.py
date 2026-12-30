@@ -102,17 +102,22 @@ def price_from_cost(cost, key: str | None, qty=1, *, fixed=None) -> Decimal:
     return max(price, floor)
 
 
-def total_for(p: dict, qty: int) -> Decimal:
+def total_for(p: dict, qty: int, user=None) -> Decimal:
+    unit = pricing.personal(p, user)
+    if unit is not None:
+        if pricing.blocked(p, user):
+            raise ApiError(409, "product_changed", "This offer is temporarily unavailable.")
+        return unit * qty
     p = stock.source(p)
     if stock.local(p["key"]):
         return p["price"] * qty
     return price_from_cost(p["price"] * qty, p["key"], qty, fixed=pricing.FIXED.get(p["key"]))
 
 
-def product_json(p: dict) -> dict:
+def product_json(p: dict, user=None) -> dict:
     return {
         "key": p["key"], "name": T.nice(p["name"]), "category": T.category_of(p),
-        "price_usd": dstr(total_for(p, 1)), "stock": max(int(p["stock"]), 0), "max_quantity": int(ctx.qty_limit(p)),
+        "price_usd": dstr(total_for(p, 1, user)), "stock": max(int(p["stock"]), 0), "max_quantity": int(ctx.qty_limit(p)),
         "in_stock": p["stock"] > 0,
     }
 
@@ -322,19 +327,22 @@ async def _purchase_locked(uid: int, key: str, qty: int, idem: str | None, *, ex
     p = await purchase_product(key, qty)
     source_key = stock.source(p)["key"]
     fixed = pricing.FIXED.get(key)
-    held = total_for(p, qty)
+    user = await ctx.db.get_user(uid)
+    special = pricing.personal(p, user)
+    checks = pricing.checks(p, user)
+    held = total_for(p, qty, user)
     if expected_total is not None and held != expected_total:
         raise ApiError(409, "price_changed", "The price changed. Review the updated total before paying.")
     order_id = f"AP{datetime.now(timezone.utc):%y%m%d}{uuid.uuid4().hex[:12].upper()}"
     idem_key = idem or f"api-{order_id}"
     try:
         if stock.local(source_key):
-            settled = await stock.buy(ctx.db, uid, p, qty, order_id, idem_key, api=True)
+            settled = await stock.buy(ctx.db, uid, p, qty, order_id, idem_key, api=True, **checks)
             if not settled["changed"]:
                 return 200, {"ok": True, "idempotent_replay": True, "order": order_json(settled["order"])}
             charged = Decimal(str(settled["order"]["charged"]))
         else:
-            reservation = await ctx.db.reserve(uid, order_id, idem_key, p, qty, held)
+            reservation = await ctx.db.reserve(uid, order_id, idem_key, p, qty, held, **checks)
     except Exception as e:
         if "insufficient_balance" in str(e):
             bal = (await ctx.db.get_user(uid) or {}).get("balance") or 0
@@ -358,7 +366,9 @@ async def _purchase_locked(uid: int, key: str, qty: int, idem: str | None, *, ex
 
         try:
             o, items, cost = delivery(await ctx.supplier.purchase(key, qty, idem_key), qty)
-            charged = min(price_from_cost(cost, key, qty, fixed=fixed), held)
+            if special is not None and held < pricing.floor(cost):
+                return await review("Supplier cost changed during purchase")
+            charged = held if special is not None else min(price_from_cost(cost, key, qty, fixed=fixed), held)
         except APIError as e:
             if uncertain(e.status):
                 return await review("Supplier outcome uncertain")
@@ -385,8 +395,8 @@ async def _purchase_locked(uid: int, key: str, qty: int, idem: str | None, *, ex
     new_bal = settled.get("balance")
     if ctx.feed_purchase:
         with suppress(Exception):
-            u = await ctx.db.get_user(uid) or {}
-            asyncio.create_task(ctx.feed_purchase(u.get("first_name") or u.get("username") or "User", p, qty, charged))
+            name = (user or {}).get("first_name") or (user or {}).get("username") or "User"
+            asyncio.create_task(ctx.feed_purchase(name, p, qty, charged if special is None else None))
     row = settled["order"]
     out = {"ok": True, "order": order_json(row)}
     if new_bal is not None:
@@ -423,6 +433,7 @@ async def api_mw(request: web.Request, handler):
         request["uid"] = uid
         resp = await handler(request)
         resp.headers.update(hdr)
+        resp.headers["Cache-Control"] = "private, no-store"
         return resp
     except ApiError as e:
         return _err(e)
@@ -464,7 +475,8 @@ async def catalog():
 
 
 async def h_products(request):
-    prods = await catalog()
+    user = await ctx.db.get_user(request["uid"])
+    prods = [p for p in await catalog() if not pricing.blocked(p, user)]
     q = request.query
     if q.get("in_stock", "").lower() in ("1", "true", "yes"):
         prods = [p for p in prods if p["stock"] > 0]
@@ -473,7 +485,7 @@ async def h_products(request):
     if q.get("search"):
         s = q["search"].strip().lower()
         prods = [p for p in prods if s in f"{p['name']} {p['key']}".lower()]
-    return _json({"ok": True, "discount_percent": dstr(C.API_DISCOUNT), "count": len(prods), "products": [product_json(p) for p in prods]})
+    return _json({"ok": True, "discount_percent": dstr(C.API_DISCOUNT), "count": len(prods), "products": [product_json(p, user) for p in prods]})
 
 
 async def h_product(request):
@@ -485,7 +497,7 @@ async def h_product(request):
     p = stock.for_reseller(p)
     if not stock.visible_to_api(p):
         raise ApiError(404, "product_not_found", f"No product with key '{key}'.")
-    return _json({"ok": True, "product": product_json(p)})
+    return _json({"ok": True, "product": product_json(p, await ctx.db.get_user(request["uid"]))})
 
 
 async def h_purchase(request):
@@ -543,7 +555,7 @@ def openapi() -> dict:
     return {
         "openapi": "3.0.3",
         "info": {"title": f"{C.BOT_NAME} Reseller API", "version": VERSION,
-                 "description": f"Order digital products from your own code. Resellers pay the normal bot price minus {dstr(C.API_DISCOUNT)}%. Human docs: /api/docs"},
+                 "description": f"Order digital products from your own code. The standard discount is {dstr(C.API_DISCOUNT)}%. Account-specific unit prices take priority. Human docs: /api/docs"},
         "servers": [{"url": base_url() if C.BASE_URL else "https://YOUR-DOMAIN/api/v1"}],
         "components": {
             "securitySchemes": {"ApiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}},
