@@ -197,8 +197,8 @@ def t_purchase(buyer: str, p: dict, qty: int, amount) -> str:
         f"{e('verified')} {esc(mask_name(buyer))}\n"
         f"{(brand(p) + ' ' + esc(pname(p))).strip()}\n"
         f"{e('qty')} Qty: {qty}\n"
-        f"{e('price')} {usd(amount)}\n\n"
-        f"{e('bolt')} <b>Delivered instantly</b> {e('ok')}"
+        + (f"{e('price')} {usd(amount)}\n\n" if amount is not None else "\n")
+        + f"{e('bolt')} <b>Delivered instantly</b> {e('ok')}"
     )
 
 

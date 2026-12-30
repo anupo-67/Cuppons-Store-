@@ -371,8 +371,8 @@ async def _tg_user(u: dict) -> dict:
 
 
 # ───────────────────────── catalog ─────────────────────────
-def _pub(p: dict) -> dict:
-    unit = pricing.total(p, 1, ctx.markup)
+def _pub(p: dict, user=None) -> dict:
+    unit = pricing.total(p, 1, ctx.markup, user)
     raw = stock.source(p).get("raw") or {}
     desc = next(
         (
@@ -453,8 +453,10 @@ async def h_products(request):
             prods = await ctx.get_products()
     except Exception:
         raise WErr(503, "The catalog is temporarily unavailable. Please try again shortly.")
+    me = await _me(request, required=False)
+    user = me["user"] if me else None
     items = sorted(
-        (_pub(p) for p in prods.values()),
+        (_pub(p, user) for p in prods.values() if not pricing.blocked(p, user)),
         key=lambda x: (x["stock"] <= 0, x["category"].lower(), x["name"].lower()),
     )
     popular = await _bestsellers.available(ctx.db, items)
@@ -978,8 +980,12 @@ async def _buy_locked(me, key, qty, idem, quoted):
     if not p or p["stock"] <= 0 or qty > ctx.qty_limit(p):
         raise WErr(409, "Stock changed. Review the quantity in your cart.", refresh=True)
     source_key = stock.source(p)["key"]
-    fixed = key in pricing.FIXED
-    unit = pricing.total(p, 1, ctx.markup)
+    if pricing.blocked(p, user):
+        raise WErr(409, "This offer is temporarily unavailable.", refresh=True)
+    special = pricing.personal(p, user)
+    checks = pricing.checks(p, user)
+    fixed = special is not None or key in pricing.FIXED
+    unit = pricing.total(p, 1, ctx.markup, user)
     if (
         unit <= 0
         or not isinstance(quoted, (str, int, float))
@@ -987,18 +993,18 @@ async def _buy_locked(me, key, qty, idem, quoted):
         or Decimal(str(quoted)) != unit
     ):
         raise WErr(409, "The price changed. Review the updated cart before paying.", refresh=True)
-    held = pricing.total(p, qty, ctx.markup)
+    held = pricing.total(p, qty, ctx.markup, user)
     oid = f"WB{datetime.now(timezone.utc):%y%m%d}{uuid.uuid4().hex[:12].upper()}"
     try:
         if stock.local(source_key):
-            finished = await stock.buy(ctx.db, uid, p, qty, oid, idem)
+            finished = await stock.buy(ctx.db, uid, p, qty, oid, idem, **checks)
             if not finished["changed"]:
                 return await _receipt(uid, finished["order"])
             row = finished["order"]
             items, cost, charged = row["items"], Decimal(str(row["cost_usdt"])), Decimal(str(row["charged"]))
         else:
             reservation = await _rpc(
-                "reserve_order",
+                "reserve_priced" if checks else "reserve_order",
                 p_uid=uid,
                 p_id=oid,
                 p_idem=idem,
@@ -1006,6 +1012,7 @@ async def _buy_locked(me, key, qty, idem, quoted):
                 p_name=p["name"],
                 p_qty=qty,
                 p_held=held,
+                **checks,
             )
     except DBError as e:
         if "stock_changed" in str(e) or "price_changed" in str(e):
@@ -1027,6 +1034,8 @@ async def _buy_locked(me, key, qty, idem, quoted):
         try:
             result = await ctx.supplier.purchase(key, qty, idem)
             order, items, cost = delivery(result, qty)
+            if special is not None and held < pricing.floor(cost):
+                return await _flag_order(row, "Supplier cost changed during purchase")
             charged = held if fixed else min(ctx.markup(cost, key), held)
         except APIError as e:
             if e.status >= 500 or 0 < e.status < 400 or e.status == 408:
@@ -1066,7 +1075,7 @@ async def _buy_locked(me, key, qty, idem, quoted):
     _bestsellers.invalidate()
     charged = Decimal(str(finished["order"]["charged"]))
     name = user.get("first_name") or user.get("username") or "User"
-    ctx.spawn(ctx.feed_purchase(name, p, qty, charged))
+    ctx.spawn(ctx.feed_purchase(name, p, qty, charged if special is None else None))
     if uid > 0:
 
         async def _tg():

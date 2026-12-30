@@ -245,7 +245,7 @@ function view(mode) {
     node.setAttribute('aria-pressed', node.dataset.act === mode);
   save('cupponsView', mode);
 }
-let lastLoad = 0;
+let lastLoad = 0, catalogVersion = 0;
 function refreshVisibleCatalog() {
   if (ready && !document.hidden && !document.querySelector('dialog[open]') &&
       !query.value && !onlySaved && !document.querySelector('[data-act=reload]').disabled &&
@@ -254,6 +254,7 @@ function refreshVisibleCatalog() {
 setInterval(refreshVisibleCatalog, 10000);
 document.addEventListener('visibilitychange', refreshVisibleCatalog);
 async function load(refresh = false, background = false) {
+  const version = ++catalogVersion;
   lastLoad = Date.now();
   if (!ready) {
     grid.innerHTML = '<div class="skeleton"></div>'.repeat(8);
@@ -263,6 +264,7 @@ async function load(refresh = false, background = false) {
   btn.disabled = true;
   try {
     const { products, rate, bestsellers } = await api(refresh ? '/products?refresh=1' : '/products');
+    if (version !== catalogVersion) return;
     if (background && (document.querySelector('dialog[open]') || query.value || onlySaved)) return;
     // Show one plan per featured brand before repeated variants.
     const seen = new Set();
@@ -287,15 +289,24 @@ async function load(refresh = false, background = false) {
     render();
     cartBadge();
   } catch (e) {
+    if (version !== catalogVersion) return;
     if (!ready) {
       grid.innerHTML = empty('cloud', 'Catalog unavailable', e.message, 'reload', 'Try again');
       $('.hero').hidden = true;
     } else if (!background) toast(e.message);
   } finally {
-    btn.disabled = false;
+    if (version === catalogVersion) btn.disabled = false;
   }
 }
 Object.assign(actions, {
+  accountCatalog() {
+    // Drop the previous wallet's catalog even if the next load fails.
+    state.products = [];
+    featuredPlans = [];
+    showPlans?.([]);
+    ready = false;
+    return load();
+  },
   render: () => render(),
   reload: () => load(true),
   reset,

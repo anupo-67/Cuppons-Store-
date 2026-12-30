@@ -18,7 +18,7 @@ def inr(d) -> str:
 
 def usdt(d) -> str:
     """'1.33 USDT' (compact, for buttons)."""
-    return f"{money(d)} USDT"
+    return credit_usdt(d)
 
 
 def inr_only(usd, up: bool = True) -> str:
@@ -36,6 +36,6 @@ rs = both  # every price/balance shown to users is now USDT-first with the INR c
 
 
 def credit_usdt(value):
-    """Preserve all six credit decimals, with at least two visible."""
+    """Preserve all six wallet decimals, with at least two visible."""
     whole, fraction = format(Decimal(str(value)), ".6f").split(".")
     return f"{whole}.{fraction.rstrip('0').ljust(2, '0')} USDT"

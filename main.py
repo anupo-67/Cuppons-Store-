@@ -400,8 +400,8 @@ async def _supplier_products(force=False) -> dict:
     return _cache["data"]
 
 
-def unit_price(p) -> Decimal:
-    return pricing.total(p, 1, markup)
+def unit_price(p, user=None) -> Decimal:
+    return pricing.total(p, 1, markup, user)
 
 
 _SKIP_WORDS = {"api", "the", "new", "premium", "pro", "buy", "get"}
@@ -601,9 +601,9 @@ async def pending_info(user: dict, balance=None):
         p = await stock.lookup(db, get_products, key, force=False)
     except Exception:
         return None
-    if not p or p["stock"] <= 0 or qty < 1 or qty > qty_limit(p):
+    if not p or p["stock"] <= 0 or qty < 1 or qty > qty_limit(p) or pricing.blocked(p, user):
         return None
-    total = pricing.total(p, qty, markup)
+    total = pricing.total(p, qty, markup, user)
     bal = Decimal(str(balance if balance is not None else user.get("balance") or 0))
     return {"p": p, "qty": qty, "total": total, "short": max(Decimal(0), total - bal)}
 
@@ -677,8 +677,8 @@ async def cmd_start(m: Message, command: CommandObject, dbuser: dict, state: FSM
     if arg.startswith("p_") and re.fullmatch(r"[0-9a-f]{8}", arg[2:]):  # "Buy Now" button from the group feed -> open that product
         with suppress(Exception):
             p = find_by_hash(await get_products(), arg[2:])
-            if p and p["stock"] > 0:
-                pt, pk = product_screen(p, 1, m.from_user.id)
+            if p and p["stock"] > 0 and not pricing.blocked(p, dbuser):
+                pt, pk = product_screen(p, 1, m.from_user.id, dbuser)
                 return await show(m, pt, pk, T.logo_src(p))
     t, k = home_view(dbuser, m.from_user)
     ph = S.photo("home")
@@ -812,12 +812,12 @@ async def _button_listing(target: str):
     return products.get(_button_key(target, products))
 
 
-def shop_item_btn(p: dict, linear: bool):
+def shop_item_btn(p: dict, linear: bool, user=None):
     """Green = in stock, red = sold out. Label: 'Name (stock)'. Linear view also shows the rupee price."""
     bid = brand_id(p) if CE["on"] else None
     name = short(p["name"], 34 if linear else 22)
-    if p["stock"] > 0:
-        label = f"{name} · {usdt(unit_price(p))} ({p['stock']:,})" if linear else f"{name} ({p['stock']:,})"
+    if p["stock"] > 0 and not pricing.blocked(p, user):
+        label = f"{name} · {usdt(unit_price(p, user))} ({p['stock']:,})" if linear else f"{name} ({p['stock']:,})"
         return btn(label, product_callback("p", p["key"]), "success", icon=bid or "shop")
     return btn(f"{name} · Sold out" if linear else f"{name} (0)", "oos", "danger", icon=bid or "warning")
 
@@ -1011,9 +1011,9 @@ async def shop_screen(cb: CallbackQuery, user: dict, cat: str = "all", page: int
     items = []
     for it in lst[page * per : (page + 1) * per]:
         if isinstance(it, tuple):
-            items.append(brand_btn(it[1], g[it[1]]) if it[0] == "b" else shop_item_btn(it[1], linear))
+            items.append(brand_btn(it[1], g[it[1]]) if it[0] == "b" else shop_item_btn(it[1], linear, user))
         else:
-            items.append(shop_item_btn(it, linear))
+            items.append(shop_item_btn(it, linear, user))
     rows += [[b] for b in items] if linear else [items[i : i + 2] for i in range(0, len(items), 2)]
     if visible and page == total - 1:
         rows.append([btn(listing["title"], "source", "primary", icon=source_icon(listing))])
@@ -1091,7 +1091,7 @@ async def msg_search(m: Message, state: FSMContext, dbuser: dict):
     hits.sort(key=lambda x: (x["stock"] <= 0, x["name"].lower()))
     sid = "search_results" if hits else "search_none"
     text = S.render(sid, C.BOT_NAME, q=esc(q), n=len(hits), more=(" · showing 15" if len(hits) > 15 else ""))
-    rows = [[shop_item_btn(p, True)] for p in hits[:15]]
+    rows = [[shop_item_btn(p, True, dbuser)] for p in hits[:15]]
     rows.append([sb(sid, "search", "ss", "primary")])
     rows.append([sb(sid, "shop", "shop"), sb(sid, "menu", "home")])
     await answer_in(m, state, text, kb(*rows))
@@ -1116,15 +1116,16 @@ def quantity_selector_max(p):
     return max(1, int(p.get("_supplier", p)["max"]))
 
 
-def product_screen(p: dict, n: int, uid: int):
+def product_screen(p: dict, n: int, uid: int, user=None):
     key = p["key"]
     mx = quantity_selector_max(p)
-    up = f"{inr_only(unit_price(p))} / {usdt(unit_price(p))}"
+    unit = unit_price(p, user)
+    up = f"{inr_only(unit)} / {usdt(unit)}"
     starts = [x for x in (1, 20, 50, 100) if x <= mx] or [1]
     ends = [(starts[i + 1] - 1) if i + 1 < len(starts) else mx for i in range(len(starts))]
     tiers = "\n".join(f"{a}–{e}: {up}" if e != a else f"{a}: {up}" for a, e in zip(starts, ends))
-    text = S.render("product", C.BOT_NAME, brand=brand_tag(p), name=esc(nice(p["name"])), tiers=tiers, price=rs(unit_price(p)), usdt=usdt(unit_price(p)),
-                    stock=f"{p['stock']:,}", max=mx, qty=1, total=rs(unit_price(p)))
+    text = S.render("product", C.BOT_NAME, brand=brand_tag(p), name=esc(nice(p["name"])), tiers=tiers, price=rs(unit), usdt=usdt(unit),
+                    stock=f"{p['stock']:,}", max=mx, qty=1, total=rs(unit))
 
     def nb(label, cbd, style="primary"):
         return btn(label, cbd, style, icon="none")
@@ -1144,8 +1145,10 @@ def product_screen(p: dict, n: int, uid: int):
     return tidy(text), kb(*rows)
 
 
-async def render_product(cb: CallbackQuery, p: dict, uid: int, n: int = 1):
-    t, k = product_screen(p, n, uid)
+async def render_product(cb: CallbackQuery, p: dict, uid: int, n: int = 1, *, user=None):
+    if pricing.blocked(p, user):
+        return await show(cb, "This offer is temporarily unavailable.", kb(nav("shop")))
+    t, k = product_screen(p, n, uid, user)
     src = T.logo_src(p)
     # already on this product's photo card -> just edit the caption in place
     photo = KEEP if (src and cb.message.photo) else src
@@ -1153,7 +1156,7 @@ async def render_product(cb: CallbackQuery, p: dict, uid: int, n: int = 1):
 
 
 @router.callback_query(F.data.startswith(("p:", "p~:")))
-async def cb_product(cb: CallbackQuery, state: FSMContext):
+async def cb_product(cb: CallbackQuery, state: FSMContext, dbuser: dict = None):
     await state.clear()
     prods = await _products_or_error(cb, cb.data.partition(":")[2])
     if prods is None:
@@ -1167,11 +1170,11 @@ async def cb_product(cb: CallbackQuery, state: FSMContext):
         return await cb.answer("Sold out right now.", show_alert=True)
     await cb.answer()
     track(cb.from_user.id, "product_view", product_key=p["key"])
-    await render_product(cb, p, cb.from_user.id)
+    await render_product(cb, p, cb.from_user.id, user=dbuser)
 
 
 @router.callback_query(F.data.startswith(("pq:", "pq~:", "qs:", "cq:")))  # qs:/cq: = buttons on older messages
-async def cb_product_qty(cb: CallbackQuery, state: FSMContext):
+async def cb_product_qty(cb: CallbackQuery, state: FSMContext, dbuser: dict = None):
     await state.clear()
     target, n = cb.data.rsplit(":", 1)
     prods = await _products_or_error(cb, target.partition(":")[2])
@@ -1181,7 +1184,7 @@ async def cb_product_qty(cb: CallbackQuery, state: FSMContext):
     if not p or p["stock"] <= 0:
         return await cb.answer("Unavailable", show_alert=True)
     await cb.answer()
-    await render_product(cb, p, cb.from_user.id, int(n) if n.isdigit() else 1)
+    await render_product(cb, p, cb.from_user.id, int(n) if n.isdigit() else 1, user=dbuser)
 
 
 class PqState(StatesGroup):
@@ -1215,14 +1218,14 @@ async def msg_custom_qty(m: Message, state: FSMContext, dbuser: dict):
         return await retry_prompt(m, state, _plain(S.render("qty_over", C.BOT_NAME, n=f"{p['stock']:,}")))
     if int(v) > p["max"]:
         return await retry_prompt(m, state, _plain(S.render("qty_max", C.BOT_NAME, n=p["max"])))
-    if Decimal(str(dbuser.get("balance") or 0)) < pricing.total(p, int(v), markup):
+    if Decimal(str(dbuser.get("balance") or 0)) < pricing.total(p, int(v), markup, dbuser):
         await remember_pending(m.from_user.id, p, int(v))
     t, k = await order_review(dbuser, p, int(v))
     await answer_in(m, state, t, k)
 
 
 @router.callback_query(F.data.startswith(("pal:", "pal~:")))
-async def cb_product_alerts(cb: CallbackQuery):
+async def cb_product_alerts(cb: CallbackQuery, dbuser: dict = None):
     """Start / Stop Alerts button on the product page (the same switch as the Stop Alerts button under alerts)."""
     uid = cb.from_user.id
     off = not ALERTS_OFF.get(uid, False)
@@ -1234,8 +1237,8 @@ async def cb_product_alerts(cb: CallbackQuery):
     ALERTS_OFF[uid] = off
     await cb.answer(S.label("alerts_stopped", "on") if not off else S.label("alerts_resumed", "off"))
     p = await _button_listing(cb.data)
-    if p and p["stock"] > 0:
-        await render_product(cb, p, uid)
+    if p and p["stock"] > 0 and not pricing.blocked(p, dbuser):
+        await render_product(cb, p, uid, user=dbuser)
 
 
 # ───────────────────────── language ─────────────────────────
@@ -1307,7 +1310,7 @@ def quote_button(uid, p, qty, total):
 async def order_review(user, p, qty):
     # Keep the original confirmation layout while projecting the correct wallet balance.
     used = Decimal(0)
-    if user.get("bonus_credit") and "invite_short" in user and not checkout_terms(p):
+    if pricing.personal(p, user) is None and user.get("bonus_credit") and "invite_short" in user and not checkout_terms(p):
         try:
             quote = await db._req("POST", "/rpc/invite_credit_quote", body={
                 "p_uid": user["tg_id"], "p_charge": pricing.total(p, qty, markup), "p_key": stock.source(p)["key"]})
@@ -1318,9 +1321,11 @@ async def order_review(user, p, qty):
 
 
 def confirm_view(user: dict, p: dict, qty: int, used=Decimal(0)):
+    if pricing.blocked(p, user):
+        return "This offer is temporarily unavailable.", kb(nav("shop"))
     if checkout_terms(p):
-        return terms_view(p, qty, user["tg_id"])
-    est = pricing.total(p, qty, markup)
+        return terms_view(p, qty, user["tg_id"], user)
+    est = pricing.total(p, qty, markup, user)
     bal = Decimal(user["balance"])
     back = nav(product_callback("pq", p["key"], qty))
     v = dict(brand=brand_tag(p), name=esc(nice(p["name"])), qty=qty, total=both(est), balance=rs(bal, up=False))
@@ -1347,7 +1352,7 @@ async def cb_qty(cb: CallbackQuery, dbuser: dict, state: FSMContext):
     if not p or qty < 1 or qty > qty_limit(p):
         await show(cb, S.render("stock_changed", C.BOT_NAME), kb([sb("stock_changed", "shop", "shop", "primary")], nav()), KEEP)
         return
-    if Decimal(str(dbuser.get("balance") or 0)) < pricing.total(p, qty, markup):
+    if Decimal(str(dbuser.get("balance") or 0)) < pricing.total(p, qty, markup, dbuser):
         await remember_pending(cb.from_user.id, p, qty)
     t, k = await order_review(dbuser, p, qty)
     await show(cb, t, k, KEEP)
@@ -1356,10 +1361,10 @@ async def cb_qty(cb: CallbackQuery, dbuser: dict, state: FSMContext):
 RULE = "━━━━━━━━━━━━━━━"
 
 
-def terms_view(p: dict, qty: int, uid: int):
+def terms_view(p: dict, qty: int, uid: int, user=None):
     """Terms of Service screen shown after the quantity is chosen and before paying."""
     key = p["key"]
-    est = pricing.total(p, qty, markup)
+    est = pricing.total(p, qty, markup, user)
     text = (f"\U0001F4CB <b>Terms of Service</b>\n\n{RULE}\n{checkout_terms(p)}\n{RULE}\n\n"
             f"<blockquote>{brand_tag(p)} {esc(nice(p['name']))} × {qty}\nTotal  <b>{both(est)}</b></blockquote>\n"
             "Tap <b>I Agree — Pay Now</b> to confirm.")
@@ -1480,8 +1485,13 @@ async def cb_buy(cb: CallbackQuery, dbuser: dict):
             return
 
         source_key = stock.source(p)["key"]
-        fixed = key in pricing.FIXED
-        held = pricing.total(p, qty, markup)
+        special = pricing.personal(p, dbuser)
+        fixed = special is not None or key in pricing.FIXED
+        held = pricing.total(p, qty, markup, dbuser)
+        if pricing.blocked(p, dbuser):
+            _quotes.pop(token, None)
+            return await show(cb, "This offer is temporarily unavailable. No payment taken.", kb(nav("shop")), KEEP)
+        checks = pricing.checks(p, dbuser)
         if held != quoted or held <= 0 or terms != checkout_terms(p):
             _quotes.pop(token, None)
             return await show(cb, "Price or terms changed. Review the product before paying.",
@@ -1492,13 +1502,13 @@ async def cb_buy(cb: CallbackQuery, dbuser: dict):
         idem = "bot-" + token
         try:
             if stock.local(source_key):
-                settled = await stock.buy(db, uid, p, qty, order_id, idem)
+                settled = await stock.buy(db, uid, p, qty, order_id, idem, **checks)
                 if not settled["changed"]:
                     return await show(cb, "Already submitted. Check My Orders.", kb(nav("ord:0")), KEEP)
                 row = settled["order"]
                 items, cost, charged = row["items"], Decimal(str(row["cost_usdt"])), Decimal(str(row["charged"]))
             else:
-                reserved = await db.reserve(uid, order_id, idem, p, qty, held)
+                reserved = await db.reserve(uid, order_id, idem, p, qty, held, **checks)
                 if not reserved["created"]:
                     return await show(cb, "Already submitted. Check My Orders.", kb(nav("ord:0")), KEEP)
         except DBError as e:
@@ -1526,6 +1536,8 @@ async def cb_buy(cb: CallbackQuery, dbuser: dict):
                 await show(cb, S.render("order_processing", C.BOT_NAME), None, KEEP)
             try:
                 o, items, cost = delivery(await api.purchase(key, qty, idem), qty)
+                if special is not None and held < pricing.floor(cost):
+                    return await review("Supplier cost changed during purchase")
                 charged = held if fixed else min(markup(cost, key), held)
             except APIError as e:
                 if uncertain(e.status):
@@ -1564,7 +1576,7 @@ async def cb_buy(cb: CallbackQuery, dbuser: dict):
             KEEP,
         )
         spawn(celebrate(cb.bot, uid, "party"))  # big animated premium emoji, gone after a few seconds
-        spawn(feed.purchase(cb.from_user.first_name or cb.from_user.username or "User", p, qty, charged))  # group feed: "New Purchase!"
+        spawn(feed.purchase(cb.from_user.first_name or cb.from_user.username or "User", p, qty, charged if special is None else None))  # group feed: "New Purchase!"
         try:
             await deliver(cb.bot, uid, order_id, p["name"], items, key=source_key, terms=terms)
         except Exception:

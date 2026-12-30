@@ -172,10 +172,10 @@ async def lookup(db, get_products, key, force=True):
     return (await get_products(force=force)).get(key)
 
 
-async def buy(db, uid, p, qty, oid, idem, api=False):
+async def buy(db, uid, p, qty, oid, idem, api=False, **checks):
     p = source(p)
-    return await rpc(db, "buy", p_uid=uid, p_key=p["key"], p_qty=qty,
-                     p_price=str(p["price"]), p_id=oid, p_idem=idem, p_api=api)
+    return await rpc(db, "buy_priced" if checks else "buy", p_uid=uid, p_key=p["key"], p_qty=qty,
+                     p_price=str(p["price"]), p_id=oid, p_idem=idem, p_api=api, **checks)
 
 
 async def manage(db, actor, action, key=None, form=None):

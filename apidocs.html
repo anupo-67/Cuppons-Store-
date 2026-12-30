@@ -154,7 +154,7 @@ curl -s -X POST __BASE__/purchase \
 
 <section id="pricing">
 <h2>Pricing</h2>
-<p>The price of every product through the API is the normal bot price minus <b>__DISC__%</b>. The <code>price_usd</code> field in <code>/products</code> is already the final price for <b>one</b> item.</p>
+<p>The standard API discount is <b>__DISC__%</b>. Account-specific fixed prices already include any discount and apply across the store and API. The <code>price_usd</code> field in <code>/products</code> is already the final price for <b>one</b> item.</p>
 <div class="card">
 <b>Example</b><br>Bot price <code>$1.20</code> → API price <code>$1.02</code> (__DISC__% off). Buying 10 items costs <code>$10.20</code>.
 </div>

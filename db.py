@@ -291,10 +291,10 @@ class DB:
         return await self._req("POST", "/rpc/bot_stats", body={})
 
     # ---------- orders ----------
-    async def reserve(self, uid, oid, idem, product, qty, held):
-        return await self._req("POST", "/rpc/web_reserve_order", body={
+    async def reserve(self, uid, oid, idem, product, qty, held, **checks):
+        return await self._req("POST", "/rpc/web_reserve_priced" if checks else "/rpc/web_reserve_order", body={
             "p_uid": uid, "p_id": oid, "p_idem": idem, "p_key": product["key"],
-            "p_name": product["name"], "p_qty": qty, "p_held": held})
+            "p_name": product["name"], "p_qty": qty, "p_held": held, **checks})
 
     async def settle(self, oid, status, **fields):
         body = {"p_id": oid, "p_status": status, **{"p_"+k: v for k,v in fields.items()}}

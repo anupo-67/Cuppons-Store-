@@ -38,7 +38,7 @@ class ProductButtons(unittest.IsolatedAsyncioTestCase):
         self.cb.data = main.shop_item_btn(p, False).callback_data
         self.assertEqual(self.cb.data, "p:" + NAME)
         await main.cb_product(self.cb, self.state)
-        main.render_product.assert_awaited_once_with(self.cb, p, 123)
+        main.render_product.assert_awaited_once_with(self.cb, p, 123, user=None)
         buttons = self.buttons(main.product_screen(p, 1, 123)[1])
         for qty in (10, 100, 500):
             self.cb.data = next(b.callback_data for b in buttons if b.text == str(qty))
@@ -50,7 +50,7 @@ class ProductButtons(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(quote[2:4], (NAME, qty))
             self.cb.data = back.callback_data
             await main.cb_product_qty(self.cb, self.state)
-            main.render_product.assert_awaited_with(self.cb, p, 123, qty)
+            main.render_product.assert_awaited_with(self.cb, p, 123, qty, user=None)
 
     async def test_multibyte_key_guides_custom_quantity_and_alerts(self):
         key = "plan:" + "🎁" * 18
@@ -75,7 +75,7 @@ class ProductButtons(unittest.IsolatedAsyncioTestCase):
         self.buttons(main.show.await_args.args[2])
         self.cb.data = next(b.callback_data for b in buttons if b.callback_data.startswith("pal"))
         await main.cb_product_alerts(self.cb)
-        main.render_product.assert_awaited_with(self.cb, p, 123)
+        main.render_product.assert_awaited_with(self.cb, p, 123, user=None)
         self.buttons(main.confirm_view(self.user, p, 500)[1])
 
     async def test_missing_or_ambiguous_token_cannot_select_another_listing(self):
