@@ -6,9 +6,11 @@ The dark storefront shows up to five in-stock subscriptions with their catalog p
 
 ## Special prices for one account
 
-Run [upgrade_v67.sql](upgrade_v67.sql) in the Supabase SQL Editor to enable per-account markups. On v65, run [upgrade_v66.sql](upgrade_v66.sql) first. Earlier installations should apply the missing numbered upgrades through v65 first. Fresh installations use [schema.sql](schema.sql). Until v66 is installed, checkout keeps using the previous pricing functions.
+Run [upgrade_v68.sql](upgrade_v68.sql) in the Supabase SQL Editor on a v67 database. On v65, apply [upgrade_v66.sql](upgrade_v66.sql) first. On v66, apply [upgrade_v67.sql](upgrade_v67.sql) before v68. Earlier installations should apply the missing numbered upgrades through v65 first. Fresh installations use [schema.sql](schema.sql). Until v66 is installed, checkout keeps using the previous pricing functions.
 
-In **Web Admin → Users**, open the account, choose **Special prices**, search for a product and choose **Fixed USDT** or **Markup %** (up to six decimal places). **Reset** restores the normal rate. The same account gets that price in Telegram, on the signed-in website and on eligible reseller API and panel products. A separate website wallet has separate prices. Public listings and other accounts keep their usual rates.
+In **Web Admin → Users**, open one account and choose **Special prices → All products**. Enter a markup and choose **Apply to all**. This overrides the account’s individual prices on all current and future catalog products. **Reset all** restores those saved rules. Entering zero sets the selling price to cost when the minimum margin permits it.
+
+To price one item, search for a product and choose **Fixed USDT** or **Markup %** (up to six decimal places). **Reset** restores the normal rate. The same account gets that price in Telegram, on the signed-in website and on eligible reseller API and panel products. A separate website wallet has separate prices. Public listings and other accounts keep their usual rates.
 
 **Markup %** replaces the normal markup. With a cost of 10 USDT and a normal markup of 97%, a 150% personal markup charges 25 USDT instead of 19.70 USDT. The rate follows the current source cost (supplier or eligible private inventory). A positive cost is required. The preview and checkout round up per unit to six decimals.
 

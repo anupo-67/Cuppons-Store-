@@ -131,6 +131,23 @@ class PanelTests(AioHTTPTestCase):
         self.assertEqual(prices["1"], "6.8")
         self.assertEqual(prices["0"], "5.0898")
 
+    async def test_catalog_markup_in_api_and_panel(self):
+        await self.login()
+        user = self.db.get_user.return_value
+        user.update(catalog_markup=Decimal("150"), product_prices={"0": "7"})
+        result = await self.client.get("/api/v1/products", headers={"X-API-Key": self.key})
+        for body in (await result.json(), await self.call("/products")):
+            prices = {p["key"]:p["price_usd"] for p in body["products"]}
+            self.assertEqual(prices["0"], "12.475")
+            self.assertEqual(prices["1"], "6.225")
+            self.assertNotIn("catalog_markup", str(body))
+        quote = await self.call("/quote", {"product":"1", "quantity":2})
+        self.assertEqual(quote["total"], "12.45")
+        user["catalog_markup"] = None
+        await self.call("/purchase", {"ref":quote["ref"]}, status=409)
+        self.db.reserve.assert_not_awaited()
+        api.ctx.supplier.purchase.assert_not_awaited()
+
     async def test_personal_markup_ignores_api_discount_and_rechecks_cost(self):
         await self.login()
         self.db.get_user.return_value["product_prices"] = {"0": "markup:150"}

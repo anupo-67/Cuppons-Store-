@@ -67,8 +67,11 @@ def markup_price(cost, percent):
 
 def personal(p, user):
     """Use the public listing key even when private inventory supplies the order."""
-    prices = user.get("product_prices") if isinstance(user, dict) else None
-    value = (prices or {}).get(p["key"])
+    if not isinstance(user, dict):
+        return None
+    if user.get("catalog_markup") is not None:
+        return markup_price(unit_cost(p), Decimal(str(user["catalog_markup"])))
+    value = (user.get("product_prices") or {}).get(p["key"])
     if value is None:
         return None
     mode, amount = split_rule(value)
