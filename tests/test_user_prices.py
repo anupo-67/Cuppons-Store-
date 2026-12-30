@@ -10,6 +10,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 import demo
 import main
 import resellerapi as api
+import stock
 import supplier_pricing as pricing
 import webadmin as admin
 import website
@@ -27,6 +28,37 @@ class PriceTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(api.ctx, "qty_limit", main.qty_limit))
         self.enterContext(patch.multiple(website.ctx, qty_limit=main.qty_limit, markup=main.markup))
         self.enterContext(patch.dict(main._quotes, {}, clear=True))
+
+    async def test_markup_replaces_normal_markup_across_channels(self):
+        user = dict(USER, product_prices={KEY: "markup:150"})
+        item = dict(ITEM, price=Decimal("10"))
+        with patch.dict(pricing.FIXED, {}, clear=True), patch.dict(main.MARKUPS, {KEY: Decimal("97")}):
+            self.assertEqual(main.unit_price(item), Decimal("19.70"))
+            self.assertEqual(main.unit_price(item, user), 25)
+            self.assertEqual(website._pub(item, user)["usd"], 25)
+            self.assertEqual(api.total_for(item, 2, user), 50)
+            self.assertEqual(main.unit_price(item, dict(USER, product_prices={})), Decimal("19.70"))
+            self.assertIn("25.00 USDT", main.confirm_view(user, item, 1)[0])
+        # The special markup also replaces a fixed public retail price.
+        self.assertEqual(main.unit_price(item, user), 25)
+        self.assertEqual(main.unit_price(dict(item, price=Decimal("11")), user), Decimal("27.5"))
+        self.assertTrue(pricing.blocked(item, dict(USER, product_prices={KEY:"markup:9"})))
+        self.assertEqual(pricing.markup_price(Decimal(".000001"), Decimal(".000001")), Decimal(".000002"))
+
+    async def test_private_markup_uses_active_source_without_exposing_cost(self):
+        local = "own_1234567890abcdef"
+        db = AsyncMock()
+        db._req.return_value = [dict(key=local, name=ITEM["name"], price="16", cost="3", active=True,
+                                     available=3, max_qty=2, category="Demo", description="", reseller=False)]
+        p = stock.merge({KEY: ITEM}, await stock.catalog(db))[KEY]
+        user = dict(USER, product_prices={KEY: "markup:150"})
+        self.assertEqual(main.unit_price(p, user), Decimal("7.50"))
+        self.assertEqual(website._pub(p, user)["usd"], 7.5)
+        self.assertNotIn("_unit_cost", website._pub(p, user))
+        self.assertEqual(pricing.checks(p, user)["p_listing"], KEY)
+        self.assertEqual(api.total_for(stock.for_reseller(p), 1, user), 5)
+        stock.source(p)["_unit_cost"] = Decimal(0)
+        self.assertTrue(pricing.blocked(p, user))
 
     async def test_retail_private_quotes_and_pending(self):
         self.assertEqual(main.unit_price(ITEM), 5)
@@ -135,6 +167,25 @@ class PriceAdmin(AioHTTPTestCase):
         self.assertIn("ok=0", (await self.submit(action="reset")).headers["Location"])
         self.assertIn("ok=1", (await self.submit(previous=str(UNIT), action="reset")).headers["Location"])
         self.assertIsNone(self.db._req.await_args.kwargs["body"]["p_price"])
+
+    async def test_admin_markup_validation_switch_and_reset(self):
+        page = await (await self.client.get(self.path, headers=self.headers)).text()
+        self.assertIn("Markup %", page)
+        for bad in ("-1", "0", "9.999999", "nan", "15.0000001", "1e2"):
+            self.assertIn("ok=0", (await self.submit(mode="markup", value=bad)).headers["Location"])
+        await self.submit(mode="discount", value="15")
+        self.db._req.assert_not_awaited()
+        self.assertIn("ok=1", (await self.submit(mode="markup", value="150")).headers["Location"])
+        self.db._req.assert_awaited_once_with("POST", "/rpc/set_user_price_rule", body={
+            "p_uid":71, "p_key":KEY, "p_rule":"markup:150", "p_previous":None})
+        self.db.get_user.return_value["product_prices"] = {KEY:"markup:150"}
+        page = await (await self.client.get(self.path, headers=self.headers)).text()
+        self.assertIn("150% markup", page)
+        self.assertIn("5.00 USDT", page)
+        await self.submit(previous="markup:150", mode="fixed", value="3.50")
+        self.assertEqual(self.db._req.await_args.kwargs["body"]["p_rule"], "3.50")
+        await self.submit(previous="markup:150", action="reset")
+        self.assertIsNone(self.db._req.await_args.kwargs["body"]["p_rule"])
 
     async def test_private_floor_with_supplier_alias(self):
         local = "own_1234567890abcdef"

@@ -92,8 +92,8 @@ except OSError:
 
 def ui_files(prefix):
     return (f'<link rel="icon" href="{prefix}/ui/mark.svg">'
-            f'<link rel="stylesheet" href="{prefix}/ui/admin.css?v=minimal3">'
-            f'<script src="{prefix}/ui/admin.js?v=minimal3" defer></script>')
+            f'<link rel="stylesheet" href="{prefix}/ui/admin.css?v=prices67">'
+            f'<script src="{prefix}/ui/admin.js?v=prices67" defer></script>')
 
 
 THEME_JS = """<script>(function(){try{var t=localStorage.getItem('adm-theme');if(!t)t=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';document.documentElement.setAttribute('data-theme',t)}catch(e){}})();</script>"""
@@ -631,27 +631,41 @@ async def r_user_prices(x, u):
     for key in sorted(products.keys() | saved.keys(), key=lambda k: (k not in saved, products.get(k, {}).get("name", k).casefold())):
         p = products.get(key)
         old = saved.get(key, "")
+        mode, value = pricing.split_rule(old) if old else ("fixed", None)
         current = credit_usdt(pricing.total(p, 1, x.markup)) if p else "Unavailable"
+        cost = pricing.unit_cost(p) if p else None
         minimum = floors.get(key)
-        label = "Special price" if old else "Store price"
-        amount = credit_usdt(old) if old else current
-        if old and (minimum is None or Decimal(old) < minimum):
+        price = pricing.personal(p, u) if p else None
+        label = "Fixed USDT" if old else "Store price"
+        if mode == "markup":
+            label = f"{value.normalize():f}% markup"
+            minimum = max(SIX, pricing.floor(cost)) if cost else None
+        amount = credit_usdt(price) if price else current
+        if old and (minimum is None or not price or price < minimum or price >= 100000000):
             label = "Review price"
-        metrics = (f'<div class="price-source">Store price <b>{current}</b> · Minimum '
-                   f'<b>{credit_usdt(minimum) if minimum else "Unavailable"}</b></div>')
-        edit = (f'<input type="number" inputmode="decimal" aria-label="Unit price in USDT" name="value" '
-                f'min="{minimum:f}" max="99999999.999999" step="0.000001" value="{e(old)}" '
-                'placeholder="USDT per item" required><button class="btn" name="action" value="save">Save price</button>'
-                if minimum else "")
+            amount = "Unavailable"
+        metrics = (f'<div class="price-source"><span>Store <b>{current}</b></span>'
+                   f'<span>Cost <b>{credit_usdt(cost) if cost is not None else "Unavailable"}</b></span>'
+                   f'<span>Fixed minimum <b>{credit_usdt(floors[key]) if key in floors else "Unavailable"}</b></span></div>')
+        edit = ""
+        if p and cost is not None and key in floors:
+            markup = " selected" if mode == "markup" else ""
+            edit = (f'<select aria-label="Price type" name="mode"><option value="fixed">Fixed USDT</option>'
+                    f'<option value="markup"{markup}>Markup %</option></select>'
+                    f'<input type="number" inputmode="decimal" aria-label="Price or markup" name="value" '
+                    f'data-cost="{cost:f}" data-minimum="{floors[key]:f}" data-margin="{max(Decimal(0), C.API_MIN_MARGIN):f}" '
+                    f'min="0" max="99999999.999999" step="0.000001" value="{value if old else ""}" '
+                    'placeholder="Enter value" required><button class="btn" name="action" value="save">Save price</button>')
         reset = '<button class="btn g" name="action" value="reset" formnovalidate>Reset</button>' if old else ""
         rows.append(f'<article class="price-item"><details><summary>{person(p["name"] if p else "Unlisted product", e(key), key)}'
                     f'<span class="price-brief">{amount}<small>{label}</small></span>{ic("right")}</summary>'
                     f'<div class="price-edit">{metrics}<form method="post" class="price-form" action="{x.p}/users/{uid}/prices">'
-                    f'{hidden(x.csrf, key=key, previous=old)}{edit}{reset}</form></div></details></article>')
+                    f'{hidden(x.csrf, key=key, previous=old)}{edit}{reset}</form>'
+                    '<output class="price-source" aria-live="polite"></output></div></details></article>')
     count = "1 custom price" if len(saved) == 1 else f"{len(saved)} custom prices"
     return (title + f'<h2>{count}</h2>'
-            '<p class="mu">Set a fixed USDT price per item for this account across the bot, website and reseller API. '
-            'Reseller discounts and referral credits do not stack. Reset restores normal pricing.</p>'
+            '<p class="mu">Set a fixed price or replace the store markup for this user. '
+            'Markup follows cost across the bot, website and reseller API. No extra discounts apply.</p>'
             '<input type="search" id="price-search" aria-label="Find a product" placeholder="Search by product name or key">'
             '<p id="price-empty" hidden>No matching products.</p><div class="price-list">'
             + ("".join(rows) or '<p>No products available.</p>') + '</div>')
@@ -1872,12 +1886,13 @@ def setup(app: web.Application, ctx):
         old = u["product_prices"].get(key)
         if not key or form.get("previous") != str(old or ""):
             flash_redirect(path, "Price changed. Reload and try again.", False)
-        price = None
+        mode = form.get("mode", "fixed")
+        price = rule = None
         if action == "save":
             raw = form.get("value", "").strip()
-            if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,6})?", raw) or Decimal(raw) <= 0:
-                flash_redirect(path, "Enter a positive USDT price with up to six decimals.", False)
-            price = Decimal(raw)
+            if mode not in ("fixed", "markup") or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,6})?", raw):
+                flash_redirect(path, "Choose a price type and enter a number with up to six decimals.", False)
+            value = Decimal(raw)
             try:
                 p = (await x.get_products(force=True)).get(key)
                 minimum = (await _account_floors(x, {key: p})).get(key) if p else None
@@ -1885,18 +1900,42 @@ def setup(app: web.Application, ctx):
                 minimum = None
             if not minimum:
                 flash_redirect(path, "Could not verify the product cost. No changes saved.", False)
-            if price < minimum:
+            if mode == "markup":
+                cost = pricing.unit_cost(p)
+                if not cost or cost <= 0:
+                    flash_redirect(path, "Set a positive inventory cost before using markup.", False)
+                if value < C.API_MIN_MARGIN:
+                    flash_redirect(path, f"Minimum markup is {C.API_MIN_MARGIN:f}%.", False)
+                price = pricing.markup_price(cost, value)
+                minimum = pricing.floor(cost)
+                rule = f"markup:{value:f}"
+            else:
+                price = value
+                rule = f"{value:f}"
+            if price < minimum or price <= 0:
                 flash_redirect(path, f"Minimum price is {credit_usdt(minimum)} including the margin.", False)
+            if price >= 100000000:
+                flash_redirect(path, "The calculated unit price is too high.", False)
         elif action != "reset" or old is None:
             flash_redirect(path, "Choose an existing price to reset.", False)
         try:
-            await x.db._req("POST", "/rpc/set_user_price", body=dict(
-                p_uid=uid, p_key=key, p_price=price, p_previous=old))
+            if mode == "markup" or str(old).startswith("markup:"):
+                await x.db._req("POST", "/rpc/set_user_price_rule", body=dict(
+                    p_uid=uid, p_key=key, p_rule=rule, p_previous=old))
+            else:
+                await x.db._req("POST", "/rpc/set_user_price", body=dict(
+                    p_uid=uid, p_key=key, p_price=price, p_previous=old))
         except DBError as ex:
-            if "price_changed" in str(ex):
+            if stock.missing(ex):
+                flash_redirect(path, "Run upgrade_v67.sql in Supabase to enable percentage pricing.", False)
+            if "price_changed" in str(ex) or "22P02" in str(ex):
                 flash_redirect(path, "Price changed. Reload and try again.", False)
             raise
-        flash_redirect(path, f"Saved {credit_usdt(price)} per item." if price else "Default pricing restored.")
+        if not price:
+            flash_redirect(path, "Default pricing restored.")
+        if mode == "markup":
+            flash_redirect(path, f"Saved {value.normalize():f}% markup. Current price is {credit_usdt(price)} per item.")
+        flash_redirect(path, f"Saved {credit_usdt(price)} per item.")
 
     async def h_orders(request, x, form):
         return render(request, x, "Orders", await r_orders(x, request.query.get("status", ""), request.query.get("q", ""), pgn(request)), "orders")

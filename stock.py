@@ -138,12 +138,12 @@ def missing(exc):
     return isinstance(exc, DBError) and ("PGRST202" in str(exc) or "42883" in str(exc))
 
 
-async def listings(db, key=None, admin=False):
+async def listings(db, key=None, admin=False, *, with_cost=False):
     global _MISSING_UNTIL
     if not admin and time.monotonic() < _MISSING_UNTIL:
         return []
     try:
-        rows = await rpc(db, "list", p_key=key, p_admin=admin)
+        rows = await rpc(db, "list", p_key=key, p_admin=admin or with_cost)
     except DBError as exc:
         if not missing(exc):
             raise
@@ -156,10 +156,12 @@ async def listings(db, key=None, admin=False):
 
 
 async def catalog(db, key=None):
-    rows = await listings(db, key)
+    # Only the server needs the cost for personal prices. Never put it in raw or public JSON.
+    rows = await listings(db, key, with_cost=True)
     return {r["key"]: dict(key=r["key"], name=r["name"], stock=int(r["available"]),
                            price=Decimal(str(r["price"])), max=int(r["max_qty"]),
                            own=True, reseller=r["reseller"],
+                           _unit_cost=Decimal(str(r["cost"])) if r.get("cost") is not None else None,
                            raw=dict(category=r["category"], description=r["description"]))
             for r in rows if r["active"]}
 
