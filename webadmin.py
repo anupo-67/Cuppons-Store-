@@ -591,8 +591,9 @@ async def r_user(x, uid: int):
                 f'<a class="btn g s" href="{deposit_url(x, view="payments", uid=uid)}">All transactions {ic("arrow")}</a></div>'
                 f'<div class="dep-caption"><b>{dep_amount(credits.amount)}</b><span>{e(D.TZ)}</span></div>'
                 + deposit_table(x, credits.rows[:5])) if credits is not None else deposit_table(x, None)
-    prices = (f'<a class="btn" href="{x.p}/users/{uid}/prices">Special prices'
-              f' · {len(u.get("product_prices") or {})}</a>')
+    rate = _catalog_rate(u)
+    summary = f"All {rate}%" if rate else len(u.get("product_prices") or {})
+    prices = f'<a class="btn" href="{x.p}/users/{uid}/prices">Special prices · {summary}</a>'
     return (head(f'<span class="av" style="{avatar_bg(uid)};width:44px;height:44px;font-size:16px">{initials(u["first_name"] or uid)}</span>{name} {badge}', sub,
                  f'<div class="row">{prices}{ban}</div>')
             + cards + activity + f'<div style="margin-top:14px">{bal}</div>{msg}{hist}<h2>Recent orders</h2>{table(["Order", "Product", "Qty", "Status", "Amount", "Date"], orows, "No orders yet")}')
@@ -615,25 +616,61 @@ async def _account_floors(x, products):
     return floors
 
 
+def _catalog_rate(u):
+    value = u.get("catalog_markup")
+    return "" if value is None else format(Decimal(str(value)).normalize(), "f")
+
+
+def _catalog_form(x, u):
+    if "catalog_markup" not in u:
+        return '<p class="mu">Run <code>upgrade_v68.sql</code> in Supabase for all-products markup.</p>'
+    rate = _catalog_rate(u)
+    minimum = max(Decimal(0), C.API_MIN_MARGIN)
+    reset = '<button class="btn g" name="action" value="reset_all" formnovalidate>Reset all</button>' if rate else ""
+    status = f'<span class="pill ok">Active · {rate}%</span>' if rate else ""
+    return (f'<section class="card"><h2>All products {status}</h2>'
+            '<p class="mu">Apply one markup to current and future products for this user. '
+            'Reset restores their saved product prices.</p>'
+            f'<form method="post" class="row" action="{x.p}/users/{u["tg_id"]}/prices">'
+            f'{hidden(x.csrf, previous=rate)}'
+            f'<input id="catalog-markup" name="value" aria-label="All products markup percent" type="number" '
+            f'inputmode="decimal" min="{minimum:f}" max="99999999.999999" step="0.000001" '
+            f'placeholder="Markup" value="{rate}" required><label for="catalog-markup">%</label>'
+            f'<button class="btn" name="action" value="save_all">Apply to all</button>{reset}</form>'
+            f'<div class="d">Minimum {minimum:f}%. A 150% markup on 10 USDT gives a price of 25 USDT. '
+            'Items without a positive cost cannot be purchased.</div></section>')
+
+
 async def r_user_prices(x, u):
     uid = u["tg_id"]
     back = f'<a href="{x.p}/users/{uid}">‹ {e(u.get("first_name") or "User")}</a> · ID <code>{uid}</code>'
     title = head("Special prices", back)
     if "product_prices" not in u:
         return title + '<p>Run <code>upgrade_v66.sql</code> in Supabase to enable special prices.</p>'
+    title += _catalog_form(x, u)
+    rate = _catalog_rate(u)
     saved = u["product_prices"]
     try:
         products = await x.get_products()
-        floors = await _account_floors(x, products)
+        floors = {} if rate else await _account_floors(x, products)
     except Exception:
         return title + '<p>Could not load prices. Try again shortly.</p>'
     rows = []
     for key in sorted(products.keys() | saved.keys(), key=lambda k: (k not in saved, products.get(k, {}).get("name", k).casefold())):
         p = products.get(key)
-        old = saved.get(key, "")
-        mode, value = pricing.split_rule(old) if old else ("fixed", None)
         current = credit_usdt(pricing.total(p, 1, x.markup)) if p else "Unavailable"
         cost = pricing.unit_cost(p) if p else None
+        if rate:
+            if not p:
+                continue
+            amount = "Unavailable" if pricing.blocked(p, u) else credit_usdt(pricing.personal(p, u))
+            rows.append(f'<article class="price-item"><details><summary>{person(p["name"], e(key), key)}'
+                        f'<span class="price-brief">{amount}<small>{rate}% markup</small></span>{ic("right")}</summary>'
+                        f'<div class="price-edit">Store {current} · Cost {credit_usdt(cost) if cost else "Unavailable"}'
+                        '</div></details></article>')
+            continue
+        old = saved.get(key, "")
+        mode, value = pricing.split_rule(old) if old else ("fixed", None)
         minimum = floors.get(key)
         price = pricing.personal(p, u) if p else None
         label = "Fixed USDT" if old else "Store price"
@@ -663,9 +700,10 @@ async def r_user_prices(x, u):
                     f'{hidden(x.csrf, key=key, previous=old)}{edit}{reset}</form>'
                     '<output class="price-source" aria-live="polite"></output></div></details></article>')
     count = "1 custom price" if len(saved) == 1 else f"{len(saved)} custom prices"
-    return (title + f'<h2>{count}</h2>'
-            '<p class="mu">Set a fixed price or replace the store markup for this user. '
-            'Markup follows cost across the bot, website and reseller API. No extra discounts apply.</p>'
+    heading = ('<h2>Prices for this user</h2>' if rate else
+               f'<h2>{count}</h2><p class="mu">Set a fixed price or replace the markup for one product.</p>')
+    return (title + heading
+            + '<p class="mu">Applies across the bot, website and reseller API. No extra discounts apply.</p>'
             '<input type="search" id="price-search" aria-label="Find a product" placeholder="Search by product name or key">'
             '<p id="price-empty" hidden>No matching products.</p><div class="price-list">'
             + ("".join(rows) or '<p>No products available.</p>') + '</div>')
@@ -1883,6 +1921,31 @@ def setup(app: web.Application, ctx):
         if "product_prices" not in u:
             flash_redirect(path, "Run upgrade_v66.sql in Supabase first.", False)
         key, action = form.get("key", ""), form.get("action")
+        if action in ("save_all", "reset_all"):
+            if "catalog_markup" not in u:
+                flash_redirect(path, "Run upgrade_v68.sql in Supabase first.", False)
+            prior = _catalog_rate(u)
+            if form.get("previous") != prior or (action == "reset_all" and not prior):
+                flash_redirect(path, "Markup changed. Reload and try again.", False)
+            value = None
+            if action == "save_all":
+                raw = form.get("value", "").strip()
+                if not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,6})?", raw):
+                    flash_redirect(path, "Enter a percentage with up to six decimals.", False)
+                value = Decimal(raw)
+                if value < C.API_MIN_MARGIN:
+                    flash_redirect(path, f"Minimum markup is {C.API_MIN_MARGIN:f}%.", False)
+            try:
+                await x.db._req("POST", "/rpc/set_user_catalog_markup", body=dict(
+                    p_uid=uid, p_markup=value, p_previous=u["catalog_markup"]))
+            except DBError as ex:
+                if "price_changed" in str(ex):
+                    flash_redirect(path, "Markup changed. Reload and try again.", False)
+                raise
+            flash_redirect(path, f"Applied {value.normalize():f}% markup to all products for this user."
+                           if value is not None else "Restored previous product prices.")
+        if u.get("catalog_markup") is not None:
+            flash_redirect(path, "Reset the all-products markup to edit individual prices.", False)
         old = u["product_prices"].get(key)
         if not key or form.get("previous") != str(old or ""):
             flash_redirect(path, "Price changed. Reload and try again.", False)

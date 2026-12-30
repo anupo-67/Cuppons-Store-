@@ -29,6 +29,22 @@ class PriceTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.multiple(website.ctx, qty_limit=main.qty_limit, markup=main.markup))
         self.enterContext(patch.dict(main._quotes, {}, clear=True))
 
+    async def test_catalog_markup_for_one_wallet_and_future_items(self):
+        user = dict(USER, catalog_markup=Decimal("150"))
+        new = dict(ITEM, key="future", price=Decimal(10))
+        own = dict(ITEM, key="own_1234567890abcdef", price=Decimal(8), _unit_cost=Decimal(3))
+        for item, unit in ((ITEM, 5), (new, 25), (own, Decimal("7.5"))):
+            self.assertEqual(main.unit_price(item, user), unit)
+            self.assertEqual(website._pub(item, user)["usd"], float(unit))
+            self.assertEqual(api.total_for(item, 2, user), 2 * unit)
+            self.assertEqual(pricing.checks(item, user)["p_personal"], unit)
+        self.assertTrue(pricing.blocked(dict(own, _unit_cost=0), user))
+        self.assertTrue(pricing.blocked(new, dict(user, catalog_markup=9)))
+        self.assertEqual(main.unit_price(ITEM, USER), UNIT)
+        user["catalog_markup"] = None
+        self.assertEqual(main.unit_price(ITEM, user), UNIT)
+        self.assertEqual(main.unit_price(new, user), main.unit_price(new))
+
     async def test_markup_replaces_normal_markup_across_channels(self):
         user = dict(USER, product_prices={KEY: "markup:150"})
         item = dict(ITEM, price=Decimal("10"))
@@ -148,6 +164,34 @@ class PriceAdmin(AioHTTPTestCase):
 
     async def submit(self, **kw):
         return await self.client.post(self.path, headers=self.headers, data={**self.form, **kw}, allow_redirects=False)
+
+    async def test_admin_all_products_save_edit_reset(self):
+        user = self.db.get_user.return_value
+        user.update(product_prices={KEY: "2.50"}, catalog_markup=None)
+        form = dict(key="", action="save_all")
+        for value in ("9.99", "-10", "5e4", "nan", "123456789", "150.0000001"):
+            self.assertIn("ok=0", (await self.submit(**form, value=value)).headers["Location"])
+        self.assertEqual((await self.submit(**form, csrf="bad")).status, 403)
+        self.db._req.assert_not_awaited()
+        self.assertIn("ok=1", (await self.submit(**form, value="150")).headers["Location"])
+        self.db._req.assert_awaited_once_with("POST", "/rpc/set_user_catalog_markup", body={
+            "p_uid": 71, "p_markup": Decimal(150), "p_previous": None})
+        user["catalog_markup"] = Decimal("150.000000")
+        page = await (await self.client.get(self.path, headers=self.headers)).text()
+        self.assertIn("Active · 150%", page)
+        self.assertIn("5.00 USDT", page)
+        self.assertIn("Reset all", page)
+        self.assertNotIn("Save price", page)
+        self.assertIn("ok=0", (await self.submit(**form, previous="", value="100")).headers["Location"])
+        self.assertIn("ok=0", (await self.submit(previous="2.50", value="20")).headers["Location"])
+        self.db._req.assert_awaited_once()
+        self.assertIn("ok=1", (await self.submit(**form, previous="150", value="97.5")).headers["Location"])
+        self.assertEqual(self.db._req.await_args.kwargs["body"]["p_markup"], Decimal("97.5"))
+        user["catalog_markup"] = Decimal("0")
+        self.products.side_effect = TimeoutError()
+        self.assertIn("Reset all", await (await self.client.get(self.path, headers=self.headers)).text())
+        self.assertIn("ok=1", (await self.submit(action="reset_all", previous="0")).headers["Location"])
+        self.assertEqual(self.db._req.await_args.kwargs["body"], {"p_uid": 71, "p_markup": None, "p_previous": 0})
 
     async def test_admin_guard_minimum_and_reset(self):
         self.assertEqual((await self.client.get(self.path, allow_redirects=False)).status, 302)
