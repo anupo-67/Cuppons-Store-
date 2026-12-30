@@ -111,6 +111,51 @@
     };
   }
   filter("#price-search",".price-item",".person","#price-empty");
+
+  // Preview in millionths of a USDT, rounding up per unit just like checkout.
+  function micros(value) {
+    const [units, fraction = ""] = value.split(".");
+    return BigInt(units + fraction.padEnd(6, "0"));
+  }
+  function unitLabel(value) {
+    const n = value.toString().padStart(7, "0");
+    return n.slice(0, -6) + "." + n.slice(-6, -4) + n.slice(-4).replace(/0+$/, "") + " USDT";
+  }
+  document.querySelectorAll(".price-form input[data-cost]").forEach(input => {
+    const mode = input.form.elements.mode;
+    const initialMode = mode.value;
+    const output = input.form.parentElement.querySelector("output");
+    function preview() {
+      const markup = mode.value === "markup";
+      input.placeholder = markup ? "Profit %" : "USDT per item";
+      input.min = markup ? input.dataset.margin : input.dataset.minimum;
+      const cost = micros(input.dataset.cost);
+      let warning = "";
+      output.textContent = "";
+      if (markup && !cost) warning = "Set a positive inventory cost before using markup.";
+      else if (input.value) {
+        if (!/^[0-9]{1,8}(?:[.][0-9]{1,6})?$/.test(input.value)) warning = "Enter up to six decimals.";
+        else if (input.validity.rangeUnderflow) warning = "Minimum " + input.min + (markup ? "%" : " USDT");
+        else {
+          const v = micros(input.value);
+          const unit = markup ? (cost * (100000000n + v) + 99999999n) / 100000000n : v;
+          if (unit >= 100000000000000n) warning = "The calculated unit price is too high.";
+          else output.textContent = "User pays " + unitLabel(unit) + " per item";
+        }
+      }
+      input.setCustomValidity(warning);
+      output.classList.toggle("warning", Boolean(warning));
+      if (warning) output.textContent = warning;
+    }
+    mode.addEventListener("change", () => {
+      input.value = mode.value === initialMode ? input.defaultValue : "";
+      preview();
+      input.focus();
+    });
+    input.addEventListener("input", preview);
+    preview();
+  });
+
   filter("#settings-search",".setting","div","#no-settings");
 
   document.querySelectorAll(".compose-tools").forEach(tools => {

@@ -42,11 +42,37 @@ async def save(db, markups, key, mode, value=None):
             FIXED.update(updated)
 
 
+SIX = Decimal("0.000001")
+
+
+def split_rule(value):
+    """V66 saved decimal strings. Percentage rules include their calculation base."""
+    raw = str(value)
+    if raw.startswith("markup:"):
+        return "markup", Decimal(raw.removeprefix("markup:"))
+    return "fixed", Decimal(raw)
+
+
+def unit_cost(p):
+    source = stock.source(p)
+    return source.get("_unit_cost") if stock.local(source["key"]) else source["price"]
+
+
+def markup_price(cost, percent):
+    """Use the same markup convention as the store, rounded up per unit."""
+    if cost is None or cost <= 0:
+        return Decimal(0)
+    return (cost * (100 + percent) / 100).quantize(SIX, rounding=ROUND_UP)
+
+
 def personal(p, user):
     """Use the public listing key even when private inventory supplies the order."""
     prices = user.get("product_prices") if isinstance(user, dict) else None
     value = (prices or {}).get(p["key"])
-    return Decimal(str(value)) if value is not None else None
+    if value is None:
+        return None
+    mode, amount = split_rule(value)
+    return markup_price(unit_cost(p), amount) if mode == "markup" else amount
 
 
 def floor(cost):
@@ -56,10 +82,12 @@ def floor(cost):
 
 def blocked(p, user):
     price = personal(p, user)
-    source = stock.source(p)
-    # Private inventory cost is checked under the product lock in stock_buy_priced.
-    return (price is not None and not stock.local(source["key"])
-            and (source["price"] <= 0 or price < floor(source["price"])))
+    if price is None:
+        return False
+    cost = unit_cost(p)
+    if price <= 0 or price >= 100000000 or cost is None:
+        return True
+    return (cost <= 0 and not stock.local(stock.source(p)["key"])) or price < floor(cost)
 
 
 def checks(p, user):
