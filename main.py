@@ -23,10 +23,11 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import BufferedInputFile, CallbackQuery, ErrorEvent, InlineKeyboardMarkup, InputMediaPhoto, Message, WebAppInfo
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 import payment_qr
+import product_cards
 
 import config as C
 import stock
@@ -690,8 +691,7 @@ async def cmd_start(m: Message, command: CommandObject, dbuser: dict, state: FSM
         with suppress(Exception):
             p = find_by_hash(await get_products(), arg[2:])
             if p and p["stock"] > 0 and not pricing.blocked(p, dbuser):
-                pt, pk = product_screen(p, 1, m.from_user.id, dbuser)
-                return await show(m, pt, pk, T.logo_src(p))
+                return await render_product(m, p, m.from_user.id, user=dbuser)
     t, k = home_view(dbuser, m.from_user)
     ph = S.photo("home")
     if ph and await _send_photo(m, ph, t, k):
@@ -1155,14 +1155,43 @@ def product_screen(p: dict, n: int, uid: int, user=None):
     return tidy(text), kb(*rows)
 
 
-async def render_product(cb: CallbackQuery, p: dict, uid: int, n: int = 1, *, user=None):
+async def render_product(event: CallbackQuery | Message, p: dict, uid: int, n: int = 1, *, user=None):
+    """Only selected products get covers. Ordinary start, home and catalog screens stay independent."""
     if pricing.blocked(p, user):
-        return await show(cb, "This offer is temporarily unavailable.", kb(nav("shop")))
-    t, k = product_screen(p, n, uid, user)
-    src = T.logo_src(p)
-    # already on this product's photo card -> just edit the caption in place
-    photo = KEEP if (src and cb.message.photo) else src
-    await show(cb, t, k, photo)
+        return await show(event, "This offer is temporarily unavailable.", kb(nav("shop")))
+    text, buttons = product_screen(p, n, uid, user)
+    if len(_plain(text).encode("utf-16-le")) > 2048:
+        return await show(event, text, buttons)
+
+    edit = isinstance(event, CallbackQuery)
+    msg = event.message if edit else event
+    src = T.logo_src(p) or product_cards.photo(p)
+    if edit and msg.photo and msg.photo[-1].file_id == src:
+        return await show(event, text, buttons, KEEP)
+
+    # Try updating the current message first. Only replace a rejected photo or stale file ID
+    # with a fresh local cover. Telegram cannot edit media in every message context.
+    sent = None
+    if edit:
+        try:
+            sent = await event.bot.edit_message_media(
+                chat_id=msg.chat.id, message_id=msg.message_id,
+                media=InputMediaPhoto(media=src, caption=text), reply_markup=buttons)
+        except TelegramBadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+    if not sent:
+        sent = await _send_photo(msg, src, text, buttons)
+        if not sent and not isinstance(src, product_cards.Cover):
+            src = product_cards.photo(p, refresh=True)
+            sent = await _send_photo(msg, src, text, buttons)
+        if not sent:
+            return await show(event, text, buttons)
+        if edit:
+            with suppress(TelegramBadRequest):
+                await msg.delete()
+    if getattr(sent, "photo", None):
+        product_cards.remember(src, sent.photo[-1].file_id)
 
 
 @router.callback_query(F.data.startswith(("p:", "p~:")))
