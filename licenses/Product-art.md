@@ -21,3 +21,6 @@ The following app icons come from the respective service websites.
 - Canva – www.canva.com
 
 The PNG sheets contain up to eight 100×100 cells per row. Each JSON file lists keys in row-major order.
+
+The Adobe Express app icon used for the Telegram product button comes from
+[Adobe Express](https://new.express.adobe.com/static/project-x-beta-favicon.5a09a3987a8e06ef.png).

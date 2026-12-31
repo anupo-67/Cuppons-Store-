@@ -28,6 +28,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from aiohttp import web
 import payment_qr
 import product_cards
+import button_logos
 
 import config as C
 import stock
@@ -826,7 +827,7 @@ async def _button_listing(target: str):
 
 def shop_item_btn(p: dict, linear: bool, user=None):
     """Green = in stock, red = sold out. Label: 'Name (stock)'. Linear view also shows the rupee price."""
-    bid = brand_id(p) if CE["on"] else None
+    bid = (brand_id(p) or button_logos.missing_logo(p)) if CE["on"] else None
     name = short(p["name"], 34 if linear else 22)
     if p["stock"] > 0 and not pricing.blocked(p, user):
         label = f"{name} · {usdt(unit_price(p, user))} ({p['stock']:,})" if linear else f"{name} ({p['stock']:,})"
@@ -848,6 +849,8 @@ def brand_btn(c: str, members: list):
             if votes:
                 top, cnt = votes.most_common(1)[0]
                 bid = top if cnt * 2 > len(members) else None
+        if not bid:
+            bid = button_logos.missing_category(c, members)
     return btn(cat_label(c), f"sh:{cid(c)}:0", "primary", icon=bid or "none")
 
 
@@ -6397,6 +6400,8 @@ async def first_start_setup(bot: Bot):
             log.info("auto-applied %s brand logos", n)
         except Exception:
             log.exception("auto brand apply failed")
+    if not brand_id({"name": "ADOBE EXPRESS", "key": "ADOBE EXPRESS"}):
+        spawn(button_logos.prepare_express(bot, C.ADMIN_IDS))
 
 
 async def check_store_schema():
