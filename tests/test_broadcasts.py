@@ -355,6 +355,34 @@ class ProductAlertTests(AioHTTPTestCase):
         self.assertEqual(response.status, 200)
         return await response.text()
 
+    async def test_stock_dms_skip_admins_only(self):
+        with patch.object(self.main.C, "ADMIN_IDS", {10, 12}):
+            for sid, extra in (("alert_stock", {"added": "1", "total": "3"}), ("alert_restock", {})):
+                self.bot.send_message.reset_mock()
+                row = await self.send(sid, **extra)
+                self.assertEqual((row["total"], row["sent"]), (1, 1))
+                self.bot.send_message.assert_awaited_once()
+                self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], 11)
+            for sid in ("alert_new", "alert_price"):
+                self.assertEqual(await self.manager.audience(sid), [10, 11, 12])
+
+    async def test_no_stock_delivery_when_only_admins_remain(self):
+        with patch.object(self.main.C, "ADMIN_IDS", {10, 11, 12}), patch.object(self.main, "db", self.db):
+            self.assertEqual(await self.main._broadcast_alert(self.bot, "alert_restock", self.product), 0)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.send_photo.assert_not_awaited()
+        self.assertFalse(self.db.settings)
+
+    async def test_stock_resend_skips_new_admins_and_opt_outs(self):
+        with patch.object(self.main.C, "ADMIN_IDS", set()):
+            row = await self.send("alert_stock", added="1", total="3")
+        self.bot.send_message.reset_mock()
+        self.db.all_user_ids.return_value = [10, 11, 13]
+        with patch.object(self.main.C, "ADMIN_IDS", {10}):
+            await self.post(row, "resend")
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], 11)
+
     async def test_alert_history_isolated_and_authenticated(self):
         self.assertEqual((await self.client.get(self.path, allow_redirects=False)).status, 302)
         self.assertEqual((await self.client.post(self.path, headers=self.headers, data={})).status, 403)

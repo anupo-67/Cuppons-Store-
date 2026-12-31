@@ -5,6 +5,7 @@ import logging
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardMarkup
 
+import config as C
 import stock
 import theme
 from broadcasts import Manager, InvalidAction, telegram
@@ -31,6 +32,13 @@ class ProductAlerts(Manager):
         if bid in self.active or row.get("alert_kind") not in KINDS:
             raise InvalidAction("Wait for the alert to finish and refresh history.")
         return row
+
+    async def audience(self, sid):
+        """Customer stock DMs exclude admins, including resends of older alerts."""
+        ids = await self.db.all_user_ids(alerts_only=True)
+        if sid in ("alert_stock", "alert_restock"):
+            return [uid for uid in ids if uid not in C.ADMIN_IDS]
+        return ids
 
     async def publish(self, sid, product, extra, text, markup, ids, *, parent=None, correction=False):
         row = self.new(text, KINDS[sid], "send", len(ids))
@@ -90,7 +98,7 @@ class ProductAlerts(Manager):
         for page in range(row["pages"]):
             refs = json.loads(await self.db.get_setting(self.receipts_key(row, page)))
             recipients.update(r[0] for r in refs if r[0] > 0)
-        ids = [uid for uid in await self.db.all_user_ids(alerts_only=True) if uid in recipients]
+        ids = [uid for uid in await self.audience(row["alert_kind"]) if uid in recipients]
         if not ids:
             raise InvalidAction("No original recipients still have alerts enabled.")
         product = await stock.lookup(self.db, get_products, row["product_key"])

@@ -4744,10 +4744,11 @@ def _render_resend(sid, product, **extra):
 
 async def _broadcast_alert(bot: Bot, sid: str, p: dict, **extra) -> int:
     text, mk = _alert_content(sid, p, **extra)
-    ids = await db.all_user_ids(alerts_only=True)
+    alerts = ProductAlerts(db, bot)
+    ids = await alerts.audience(sid)
     if not ids:
         return 0
-    row = await ProductAlerts(db, bot).publish(sid, p, extra, text, mk, ids)
+    row = await alerts.publish(sid, p, extra, text, mk, ids)
     return row["sent"]
 
 
