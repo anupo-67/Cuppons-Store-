@@ -2277,14 +2277,56 @@ async def bp_alert(bot: Bot, e: Exception):
             await notify_admins(bot, f"{E('warning')} <b>Binance Pay check failed</b>\n<code>{esc(BP_STAT['err'])}</code>\n{bp_hint(BP_STAT['err'])}")
 
 
+BP_QUICK_AMOUNTS = (2, 4, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100)
+
+
+def bp_quick_amounts():
+    # Recheck the current admin limits on tap, even for keyboards sent earlier.
+    return [a for a in BP_QUICK_AMOUNTS if C.MIN_DEPOSIT_BINANCE <= a <= C.MAX_DEPOSIT_BINANCE]
+
+
+def bp_amount_view():
+    chips = [btn(f"${a}", f"bpa:{a}", icon="none") for a in bp_quick_amounts()]
+    rows = [chips[i:i + 3] for i in range(0, len(chips), 3)]
+    rows.append([btn("Custom amount", "bpc", icon="money")])
+    rows.append(nav("dep"))
+    prompt = "Choose an amount in USDT or enter a custom amount." if chips else "Enter a custom amount in USDT."
+    text = (f"{E('pay')} <b>Add funds · Binance Pay</b>\n\n{prompt}\n\n"
+            f"<blockquote>Minimum  <b>{money(C.MIN_DEPOSIT_BINANCE)} USDT</b>\n"
+            f"Maximum  <b>{money(C.MAX_DEPOSIT_BINANCE)} USDT</b></blockquote>")
+    return text, kb(*rows)
+
+
 @router.callback_query(F.data == "bp")
 async def cb_bp(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await cb.answer()
     if not bp_enabled():
-        return
+        return await cb.answer("Binance Pay is unavailable.", show_alert=True)
+    await cb.answer()
+    await show(cb, *bp_amount_view(), photo=KEEP)
+
+
+@router.callback_query(F.data == "bpc")
+async def cb_bp_custom(cb: CallbackQuery, state: FSMContext):
+    if not bp_enabled():
+        return await cb.answer("Binance Pay is unavailable.", show_alert=True)
+    await cb.answer()
     await ask(cb, state, BpAmtState.waiting,
-              S.render("binance_amount", C.BOT_NAME, min=money(C.MIN_DEPOSIT_BINANCE), max=money(C.MAX_DEPOSIT_BINANCE)), "dep")
+              S.render("binance_amount", C.BOT_NAME, min=money(C.MIN_DEPOSIT_BINANCE), max=money(C.MAX_DEPOSIT_BINANCE)), "bp")
+
+
+@router.callback_query(F.data.startswith("bpa:"))
+async def cb_bp_quick(cb: CallbackQuery, state: FSMContext):
+    if not bp_enabled():
+        return await cb.answer("Binance Pay is unavailable.", show_alert=True)
+    amount = cb.data[4:]
+    if amount not in {str(a) for a in bp_quick_amounts()}:
+        await cb.answer("Please select an available amount.", show_alert=True)
+        return await show(cb, *bp_amount_view(), photo=KEEP)
+    await cb.answer()
+    await state.clear()
+    msg = cb.message
+    await bp_instructions(cb, Decimal(amount), (msg.chat.id, msg.message_id, bool(msg.photo)))
 
 
 @router.message(BpAmtState.waiting)
@@ -2303,14 +2345,19 @@ async def msg_bp_amount(m: Message, state: FSMContext):
     await state.clear()
     with suppress(Exception):
         await m.delete()
+    await bp_instructions(m, base, d.get("ref"))
+
+
+async def bp_instructions(ev, base: Decimal, ref):
+    """Both preset and typed amounts go through the same Order ID verification flow."""
     amt_s = money(base)
     text = S.render("binance_pay", C.BOT_NAME, payid=esc(C.BINANCE_PAY_ID), amount=amt_s)
     mk = kb([sb("binance_pay", "copy", copy=C.BINANCE_PAY_ID)],
             [sb("binance_pay", "submit", f"bpo:{amt_s}", "success")],
-            [sb("binance_pay", "back", "dep")])
-    await _out(m, d.get("ref"), text, mk)
-    track(m.from_user.id, "deposit_started", amount=base, meta={"method": "binancepay"})
-    spawn(offer.arm(m.from_user.id))
+            [sb("binance_pay", "back", "bp")])
+    await _out(ev, ref, text, mk)
+    track(ev.from_user.id, "deposit_started", amount=base, meta={"method": "binancepay"})
+    spawn(offer.arm(ev.from_user.id))
 
 
 @router.callback_query(F.data.startswith("bpo"))
