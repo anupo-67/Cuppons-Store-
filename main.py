@@ -48,7 +48,7 @@ import website as WEB
 import screens as S
 import theme as T
 import webadmin
-from cupponhub import delivery, uncertain, APIError, APIUncertain, CupponAPI
+from cupponhub import product_terms, delivery, uncertain, APIError, APIUncertain, CupponAPI
 from db import DB, DBError, SEGMENT_LABELS
 from fmt import credit_usdt, inr_only, RATE, both, inr, money, rs, usdt
 from binancepay import BinancePay, BinancePayError
@@ -90,7 +90,6 @@ USER_LANG: dict[int, str] = {}   # uid -> language code (fallback when the users
 ALERTS_OFF: dict[int, bool] = {}  # uid -> alerts muted (filled by the middleware on every update)
 _lang_warn = {"t": 0.0}
 MARKUPS: dict[str, Decimal] = {}
-HOWTO: dict[str, str] = {}  # product key -> "how to use" text (HTML), persisted in settings "howto"
 CATCFG: dict = {"hidden": [], "rename": {}}  # shop category buttons: hidden names + display names (persisted in settings "cat_cfg")
 
 
@@ -110,7 +109,18 @@ def markup(d: Decimal, key: str | None = None) -> Decimal:
     return (Decimal(d) * (1 + pct / 100)).quantize(SIX, rounding=ROUND_UP)
 
 
+async def retire_manual_guides():
+    """Atomically retire old admin guides without loading them or touching other settings."""
+    try:
+        await db._req("PATCH", "/settings", params={"key": "eq.howto"},
+                      body={"key": "howto_archive"}, prefer="return=minimal")
+    except Exception as exc:
+        # The old key is never read, even when migration needs a retry on restart.
+        log.warning("Manual guide archive deferred (%s)", type(exc).__name__)
+
+
 async def load_markups():
+    await retire_manual_guides()
     try:
         fresh = await db.get_markups()
         MARKUPS.clear()
@@ -141,10 +151,6 @@ async def load_markups():
             d_ = json.loads(cc)
             CATCFG["hidden"] = list(d_.get("hidden", []))
             CATCFG["rename"] = dict(d_.get("rename", {}))
-        ht = await db.get_setting("howto")
-        HOWTO.clear()
-        if ht:
-            HOWTO.update(json.loads(ht))
         bm = await db.get_setting("brand_map")
         if bm:
             BRANDS.clear()
@@ -217,6 +223,12 @@ KEEP = object()  # show(..., photo=KEEP): edit whatever is on screen (text or ph
 async def edit_ref(bot: Bot, ref, text, mk=None):
     """Edit a message we only know by (chat_id, message_id, is_photo). Falls back to a new message."""
     chat_id, mid, is_photo = ref
+    if is_photo and len(_plain(text).encode("utf-16-le")) > 2048:
+        # A full policy may fit a message but exceed Telegram's caption limit.
+        await bot.send_message(chat_id, text, reply_markup=mk, disable_web_page_preview=True)
+        with suppress(TelegramBadRequest):
+            await bot.edit_message_reply_markup(chat_id=chat_id, message_id=mid, reply_markup=None)
+        return
     try:
         if is_photo:
             await bot.edit_message_caption(chat_id=chat_id, message_id=mid, caption=text, reply_markup=mk)
@@ -1139,8 +1151,6 @@ def product_screen(p: dict, n: int, uid: int, user=None):
     off = ALERTS_OFF.get(uid, False)
     rows.append([sb("product", "alerts_on" if off else "alerts_off", product_callback("pal", key),
                     "primary" if off else "danger")])
-    if HOWTO.get(key):  # guide / terms the admin wrote for this product
-        rows.append([sb("product", "howto", product_callback("hu", key, 1))])
     rows.append(nav(product_back({}, p, uid))[:1])  # just "Back", like the reference
     return tidy(text), kb(*rows)
 
@@ -1220,8 +1230,7 @@ async def msg_custom_qty(m: Message, state: FSMContext, dbuser: dict):
         return await retry_prompt(m, state, _plain(S.render("qty_max", C.BOT_NAME, n=p["max"])))
     if Decimal(str(dbuser.get("balance") or 0)) < pricing.total(p, int(v), markup, dbuser):
         await remember_pending(m.from_user.id, p, int(v))
-    t, k = await order_review(dbuser, p, int(v))
-    await answer_in(m, state, t, k)
+    await present_review(m, dbuser, p, int(v), state)
 
 
 @router.callback_query(F.data.startswith(("pal:", "pal~:")))
@@ -1286,13 +1295,12 @@ _quotes = {}
 
 
 def checkout_terms(p: dict) -> str:
-    """Show store descriptions as plain text alongside any formatted admin guide."""
+    """Use only the terms of the inventory actually fulfilling this order."""
     source = stock.source(p)
-    guide = HOWTO.get(source["key"]) or HOWTO.get(p["key"]) or ""
-    desc = ((source.get("raw") or {}).get("description") or "").strip() if source.get("own") else ""
-    if not desc or desc == _plain(guide):
-        return guide
-    return esc(desc) + ("\n\n" + guide if guide else "")
+    raw = source.get("raw") or {}
+    if source.get("own"):
+        return esc((raw.get("description") or "").strip())
+    return esc(product_terms(raw)[1])
 
 
 def quote_button(uid, p, qty, total):
@@ -1354,35 +1362,64 @@ async def cb_qty(cb: CallbackQuery, dbuser: dict, state: FSMContext):
         return
     if Decimal(str(dbuser.get("balance") or 0)) < pricing.total(p, qty, markup, dbuser):
         await remember_pending(cb.from_user.id, p, qty)
-    t, k = await order_review(dbuser, p, qty)
-    await show(cb, t, k, KEEP)
+    await present_review(cb, dbuser, p, qty)
 
 
 RULE = "━━━━━━━━━━━━━━━"
+
+
+def telegram_parts(text: str, limit=4096):
+    """Keep formatted messages intact when possible. Never cut an HTML entity in half."""
+    plain = _plain(text)
+    if len(plain.encode("utf-16-le")) <= limit * 2:
+        return [text]
+    parts = []
+    start = 0
+    while start < len(plain):
+        chunk = plain[start:start + limit].encode("utf-16-le")[:limit * 2].decode("utf-16-le", "ignore")
+        if start + len(chunk) < len(plain):
+            for boundary in ("\n", " "):
+                cut = chunk.rfind(boundary)
+                if cut >= len(chunk) // 2:
+                    chunk = chunk[:cut + 1]
+                    break
+        if chunk.strip():
+            parts.append(esc(chunk))
+        start += len(chunk)
+    return parts
+
+
+async def present_review(event, user, product, qty, state=None):
+    """Show all terms immediately, putting the only payment button below the last line."""
+    text, buttons = await order_review(user, product, qty)
+    parts = telegram_parts(text)
+    first_buttons = buttons if len(parts) == 1 else None
+    if state is None:
+        await show(event, parts[0], first_buttons, KEEP)
+    else:
+        await answer_in(event, state, parts[0], first_buttons)
+    for index, part in enumerate(parts[1:], 2):
+        await event.bot.send_message(event.from_user.id, part, disable_web_page_preview=True,
+                                     reply_markup=buttons if index == len(parts) else None)
 
 
 def terms_view(p: dict, qty: int, uid: int, user=None):
     """Terms of Service screen shown after the quantity is chosen and before paying."""
     key = p["key"]
     est = pricing.total(p, qty, markup, user)
-    text = (f"\U0001F4CB <b>Terms of Service</b>\n\n{RULE}\n{checkout_terms(p)}\n{RULE}\n\n"
-            f"<blockquote>{brand_tag(p)} {esc(nice(p['name']))} × {qty}\nTotal  <b>{both(est)}</b></blockquote>\n"
+    product = f"{brand_tag(p)} {esc(nice(p['name']))}".strip()
+    text = (f"{E('copy')} <b>Terms of Service</b>\n\n{RULE}\n{checkout_terms(p)}\n{RULE}\n\n"
+            f"<blockquote>{product} × {qty}\nTotal  <b>{both(est)}</b></blockquote>\n"
             "Tap <b>I Agree — Pay Now</b> to confirm.")
     k = kb([btn("I Agree — Pay Now", quote_button(uid, p, qty, est), "success", icon="check")],
            nav(product_callback("pq", key, qty)))
-    return text.replace("\n ", "\n").replace("<blockquote> ", "<blockquote>").strip(), k
+    return text, k
 
 
-@router.callback_query(F.data.startswith(("hu:", "hu~:")))
-async def cb_howto_user(cb: CallbackQuery):
-    target, n = cb.data.rsplit(":", 1)
-    key = _button_key(target, HOWTO)
-    g = HOWTO.get(key)
-    if not g:
-        return await cb.answer("No guide for this product.", show_alert=True)
-    await cb.answer()
-    back = product_callback("pq", key, int(n) if n.isdigit() else 1)
-    await show(cb, f"\U0001F4D6 <b>How to Use</b>\n\n{g}", kb(nav(back)), KEEP)
+@router.callback_query(F.data.startswith(("hu:", "hu~:", "adm_ht:", "ht:")))
+async def cb_retired_guide(cb: CallbackQuery):
+    """Old product and admin messages may still carry retired guide buttons."""
+    await cb.answer("Select a quantity to see current product terms.", show_alert=True)
 
 
 # ───────────────────────── 7-9. purchase → success → delivery ─────────────────────────
@@ -1406,21 +1443,15 @@ def items_file(order_id: str, items, raw=False) -> BufferedInputFile:
     return BufferedInputFile(body.encode(), filename=f"{order_id}.txt")
 
 
-async def send_howto(bot: Bot, uid: int, key: str | None):
-    """Send the admin a preview of the saved guide."""
-    text = HOWTO.get(key or "")
-    if not text:
-        return
-    try:
-        await bot.send_message(uid, f"\U0001F4D6 <b>How to use</b>\n\n{text}", disable_web_page_preview=True)
-    except Exception:
-        log.exception("howto send failed for %s", key)
-
-
 async def delivery_terms(key: str | None) -> str:
     """Read the current checkout text, including descriptions of paused products."""
     if not stock.local(key):
-        return HOWTO.get(key) or ""
+        if key and C.CUPPON_API_KEY:
+            # A private restock must not replace the supplier terms of a past order.
+            product = (await _supplier_products()).get(key)
+            if product:
+                return checkout_terms(product)
+        return ""
     rows = await stock.listings(db, key, admin=True)
     return checkout_terms({"key": key, "own": True, "raw": rows[0] if rows else {}})
 
@@ -1666,13 +1697,14 @@ async def cb_delivery_details(cb: CallbackQuery):
     try:
         terms = await delivery_terms(order.get("product_key"))
     except Exception:
-        log.exception("Could not load details for order %s", order["order_id"])
+        log.exception("Could not load details for order %s", cb.data[3:])
         return await cb.answer("Could not load details. Please try again.", show_alert=True)
     if not terms:
         return await cb.answer("No details available.", show_alert=True)
     await cb.answer()
-    await cb.bot.send_message(cb.from_user.id, f"\U0001F4CB <b>Terms of Service</b>\n\n{terms}",
-                              disable_web_page_preview=True)
+    for page in telegram_parts(terms, 4000):
+        await cb.bot.send_message(cb.from_user.id, f"{E('copy')} <b>Terms of Service</b>\n\n{page}",
+                                  disable_web_page_preview=True)
 
 
 @router.callback_query(F.data.startswith("of:"))
@@ -1745,8 +1777,7 @@ async def cb_resume_buy(cb: CallbackQuery, dbuser: dict, state: FSMContext):
         return await show(cb, S.render("unavailable", C.BOT_NAME), kb(nav("shop")))
     if info["short"] > 0:
         return await cb_dep(cb, state, fresh)
-    t, k = await order_review(fresh, info["p"], info["qty"])
-    await show(cb, t, k, KEEP)
+    await present_review(cb, fresh, info["p"], info["qty"])
 
 
 @router.callback_query(F.data == "dep")
@@ -2960,7 +2991,6 @@ ADMIN_HELP = (
     "/addbal &lt;id&gt; &lt;amount&gt; · /deduct &lt;id&gt; &lt;amount&gt;\n"
     "/user &lt;id&gt; · /ban &lt;id&gt; · /unban &lt;id&gt;\n"
     "/setmarkup &lt;product_key&gt; &lt;percent&gt; · /delmarkup &lt;key&gt; · /markups\n"
-    "/sethowto &lt;product_key&gt; &lt;text&gt; · /delhowto &lt;key&gt; · /howtos (guide available via Details after purchase)\n"
     "/bonus (deposit bonus panel with buttons)\n/setrate &lt;inr_per_usd&gt; · /confirmupi &lt;ref&gt; &lt;utr&gt; · /ccdebug (CCPayment status) · /ccrescan (lost crypto deposit) · /bpdebug (Binance Pay history) · /forcejoin (channels: /fjadd /fjname /fjdel) · /bpmark &lt;order_id&gt; &lt;user_id&gt; &lt;amt&gt; (mark manually credited)\n"
     "/apiban &lt;id&gt; · /apiunban &lt;id&gt; · /apirevoke &lt;id&gt; · /apistats (reseller API)\n"
     "/broadcast &lt;html text&gt; · /broadcast segment:&lt;key&gt; &lt;text&gt;\n"
@@ -2981,7 +3011,6 @@ class AdmState(StatesGroup):
     bcast = State()
     rate = State()
     catname = State()
-    howto = State()
 
 
 class LogoState(StatesGroup):
@@ -3019,7 +3048,7 @@ async def admin_view():
         [n("Logos", "adm_logos"), n("Categories", "adm_cats")],
         [n("My products · Stock", "inv:list:0", "primary")],
         [n("Supplier", "adm_api"), n("Refresh catalog", "adm_cache")],
-        [n("How-to guides", "adm_ht:0"), n(f"Animated emoji: {'On' if CE['on'] else 'Off'}", "adm_ce")],
+        [n(f"Animated emoji: {'On' if CE['on'] else 'Off'}", "adm_ce")],
     ]
     if C.ADMIN_WEB_PASSWORD and C.BASE_URL:
         rows.append([n("Web admin panel", None, "primary", url=C.BASE_URL + C.ADMIN_WEB_PATH), n("Commands", "adm_help")])
@@ -3426,170 +3455,6 @@ async def msg_cat_name(m: Message, state: FSMContext):
     await save_cats()
     t, k = await cats_view(f"{E('success')} <b>Saved</b>")
     await answer_in(m, state, t, k)
-
-
-def entities_html(text: str, entities) -> tuple[str, int]:
-    """Telegram message text + entities -> (safe Telegram-HTML, number of premium emoji).
-    Own converter instead of Message.html_text: it never raises on odd offsets and keeps overlapping formatting
-    (italic + premium emoji + underline ...) properly nested."""
-    u = (text or "").encode("utf-16-le")
-    n = len(u) // 2
-    ents = []
-    for e in entities or []:
-        s, ln = int(e.offset), int(e.length)
-        if ln <= 0 or s < 0 or s >= n:
-            continue
-        t = e.type
-        if t == "bold": tag = "<b>", "</b>"
-        elif t == "italic": tag = "<i>", "</i>"
-        elif t == "underline": tag = "<u>", "</u>"
-        elif t == "strikethrough": tag = "<s>", "</s>"
-        elif t == "spoiler": tag = "<tg-spoiler>", "</tg-spoiler>"
-        elif t == "code": tag = "<code>", "</code>"
-        elif t == "blockquote": tag = "<blockquote>", "</blockquote>"
-        elif t == "expandable_blockquote": tag = "<blockquote expandable>", "</blockquote>"
-        elif t == "text_link" and getattr(e, "url", None): tag = f'<a href="{html.escape(e.url, quote=True)}">', "</a>"
-        elif t == "custom_emoji" and getattr(e, "custom_emoji_id", None): tag = f'<tg-emoji emoji-id="{e.custom_emoji_id}">', "</tg-emoji>"
-        else:
-            continue
-        ents.append((s, min(s + ln, n), tag, t))
-    cuts = sorted({0, n, *[x[0] for x in ents], *[x[1] for x in ents]})
-    out, stack = [], []
-    for a, b in zip(cuts, cuts[1:]):
-        want = sorted((x for x in ents if x[0] <= a and x[1] >= b), key=lambda x: (x[3] == "custom_emoji", x[0], -x[1]))
-        i = 0
-        while i < len(stack) and i < len(want) and stack[i] is want[i]:
-            i += 1
-        while len(stack) > i:
-            out.append(stack.pop()[2][1])
-        for x in want[i:]:
-            out.append(x[2][0])
-            stack.append(x)
-        out.append(html.escape(u[a * 2:b * 2].decode("utf-16-le", "replace"), quote=False))
-    while stack:
-        out.append(stack.pop()[2][1])
-    return "".join(out), sum(1 for x in ents if x[3] == "custom_emoji")
-
-
-# ── per-product "how to use" guides (admin panel buttons)
-def _hid(key: str) -> str:
-    return hashlib.sha1(key.encode()).hexdigest()[:10]  # short id for callback_data (product keys can be long)
-
-
-async def _ht_catalog() -> dict[str, dict]:
-    try:
-        prods = dict(await get_products())
-    except Exception:
-        prods = {}
-    for k in HOWTO:  # keep guides of products that left the catalog reachable
-        prods.setdefault(k, {"key": k, "name": k, "stock": 0})
-    return prods
-
-
-async def howto_list_view(page: int = 0, note: str = ""):
-    prods = await _ht_catalog()
-    items = sorted(prods.values(), key=lambda p: (p["key"] not in HOWTO, nice(p["name"]).lower()))  # products with a guide first
-    size = 8
-    chunk = items[page * size:(page + 1) * size]
-    rows = [[btn(f"{'✓ ' if p['key'] in HOWTO else ''}{short(p['name'], 30)}", f"ht:o:{_hid(p['key'])}", "success" if p["key"] in HOWTO else None, icon="none")] for p in chunk]
-    pg = []
-    if page > 0:
-        pg.append(btn("‹ Prev", f"adm_ht:{page - 1}", icon="none"))
-    if (page + 1) * size < len(items):
-        pg.append(btn("Next ›", f"adm_ht:{page + 1}", icon="none"))
-    if pg:
-        rows.append(pg)
-    rows.append(nav("adm"))
-    text = ((f"{note}\n\n" if note else "") + f"\U0001F4D6 <b>How-to guides</b>\nPick a product to add or edit its guide. Buyers see it as <b>How to Use</b> on the product page, as <b>Terms of Service</b> before paying, and under <b>Details</b> on the delivery message. Premium emoji are kept.\n"
-            f"<blockquote>✓ = guide set  ·  {len(HOWTO)} of {len(prods)} products</blockquote>"
-            + ("" if prods else "\n\nNo products loaded right now."))
-    return text, kb(*rows)
-
-
-async def _ht_key(hid: str) -> str | None:
-    return next((k for k in await _ht_catalog() if _hid(k) == hid), None)
-
-
-def howto_item_view(key: str, p: dict | None, note: str = ""):
-    g = HOWTO.get(key)
-    name = esc(nice((p or {}).get("name") or key))
-    body = g if g else "<i>No guide yet.</i>"
-    text = ((f"{note}\n\n" if note else "") + f"\U0001F4D6 <b>{name}</b>\n<code>{esc(key)}</code>\n\n{body}")
-    rows = [[btn("Edit guide" if g else "Add guide", f"ht:e:{_hid(key)}", "primary", icon="none")]]
-    if g:
-        rows.append([btn("Send me a preview", f"ht:p:{_hid(key)}", icon="none"), btn("Remove", f"ht:d:{_hid(key)}", "danger", icon="none")])
-    rows.append(nav("adm_ht:0"))
-    return text, kb(*rows)
-
-
-@router.callback_query(F.data.startswith("adm_ht:"))
-async def cb_adm_ht(cb: CallbackQuery, state: FSMContext):
-    if not await _guard(cb):
-        return
-    await state.clear()
-    await cb.answer()
-    t, k = await howto_list_view(int(cb.data.split(":")[1]))
-    await show(cb, t, k)
-
-
-@router.callback_query(F.data.startswith("ht:"))
-async def cb_ht(cb: CallbackQuery, state: FSMContext):
-    if not await _guard(cb):
-        return
-    _, act, hid = cb.data.split(":")
-    key = await _ht_key(hid)
-    if not key:
-        return await cb.answer("Product not found. Refresh the catalog and try again.", show_alert=True)
-    p = (await _ht_catalog()).get(key)
-    await state.clear()
-    if act == "o":
-        await cb.answer()
-        t, k = howto_item_view(key, p)
-        return await show(cb, t, k)
-    if act == "e":
-        await cb.answer()
-        return await ask(cb, state, AdmState.howto,
-                         f"\U0001F4D6 <b>{esc(nice((p or {}).get('name') or key))}</b>\nSend the guide text. Several lines are fine, and Telegram "
-                         "<b>bold</b>, <i>italic</i> and links work.\nPremium (custom) emoji are kept.", f"ht:o:{hid}", key=key, hid=hid)
-    if act == "p":
-        await cb.answer("Preview sent")
-        return await send_howto(cb.bot, cb.from_user.id, key)
-    if act == "d":
-        HOWTO.pop(key, None)
-        await _save_howto()
-        await cb.answer("Guide removed")
-        t, k = howto_item_view(key, p, f"{E('success')} <b>Removed</b>")
-        return await show(cb, t, k)
-
-
-@router.message(AdmState.howto)
-async def msg_ht(m: Message, state: FSMContext):
-    if not is_admin(m.from_user.id):
-        return
-    d = await state.get_data()
-    key = d.get("key")
-    try:
-        text, n_emoji = entities_html(m.text or "", m.entities)
-        text = text.strip()
-        if not key or not text:
-            return await retry_prompt(m, state, "Please send the guide as text.")
-        if len(text) > 3200:
-            return await retry_prompt(m, state, "Too long. Keep it under 3200 characters.")
-        try:  # send + delete: catches broken formatting here, never on a customer's screen
-            t_ = await m.bot.send_message(m.chat.id, f"\U0001F4D6 <b>How to use</b>\n\n{text}", disable_web_page_preview=True)
-            with suppress(Exception):
-                await t_.delete()
-        except Exception:
-            return await retry_prompt(m, state, "That text has broken formatting. Send it again.")
-        HOWTO[key] = text
-        await _save_howto()
-        emo = (f"{n_emoji} premium emoji kept." if n_emoji else
-               "No premium emoji found in your message, so plain emoji are used. Send the guide from a Telegram Premium account to keep them.")
-        t, k = howto_item_view(key, (await _ht_catalog()).get(key), f"{E('success')} <b>Saved</b>. Shown on the product page, before payment and under <b>Details</b> on the delivery message.\n{emo}")
-        await answer_in(m, state, t, k)
-    except Exception as e:
-        log.exception("howto save failed")
-        await retry_prompt(m, state, f"Could not save: {esc(str(e)[:120])}")
 
 
 # ── rate
@@ -4649,66 +4514,6 @@ async def cmd_rawproduct(m: Message):
         return await m.answer("No products.")
     p = next(iter(prods.values()))
     await m.answer("<pre>" + esc(json.dumps(p.get("raw"), indent=1, ensure_ascii=False, default=str)[:3000]) + "</pre>")
-
-
-# ───────────────────────── per-product "how to use" guide (admin) ─────────────────────────
-async def _save_howto():
-    await db.set_setting("howto", json.dumps(HOWTO, ensure_ascii=False))
-
-
-@router.message(Command("sethowto"))
-async def cmd_sethowto(m: Message, command: CommandObject):
-    """/sethowto <product_key> <guide...>  (several lines and Telegram bold/italic/links are fine)."""
-    if not is_admin(m.from_user.id):
-        return
-    html_, n_emoji = entities_html(m.text or "", m.entities)
-    body = re.sub(r"^/sethowto(@\w+)?\s+", "", html_, count=1)
-    parts = body.split(None, 1)
-    if len(parts) < 2:
-        return await m.answer("Usage: <code>/sethowto &lt;product_key&gt; &lt;guide text&gt;</code>\n"
-                              "Write the guide on several lines if you like; bold/italic/links work.\n"
-                              "Find product keys with /markups. Example:\n<code>/sethowto crunchyroll_1m 1. Open the link in Chrome\n2. Log in with a fresh account</code>")
-    key, text = parts[0], parts[1].strip()
-    if len(text) > 3200:
-        return await m.answer("Too long. Keep it under 3200 characters.")
-    try:  # send it to the admin first: broken formatting is caught here, not on a customer's screen
-        await m.answer(f"\U0001F4D6 <b>How to use</b>\n\n{text}", disable_web_page_preview=True)
-    except Exception as e:
-        return await m.answer(f"{E('warning')} The text has broken formatting, nothing was saved.\n<code>{esc(str(e)[:200])}</code>")
-    HOWTO[key] = text
-    await _save_howto()
-    known = key in _cache["data"] or stock.local(key)
-    await m.answer(f"{E('success')} Saved for <code>{esc(key)}</code>. Buyers see it on the product page (How to Use), before paying (Terms of Service) and under <b>Details</b> on the delivery message (above is the preview). Premium emoji kept: {n_emoji}."
-                   + ("" if known else "\n<i>Note: this key is not in the current catalog. Check it with /markups.</i>"))
-
-
-@router.message(Command("delhowto"))
-async def cmd_delhowto(m: Message, command: CommandObject):
-    if not is_admin(m.from_user.id) or not command.args:
-        return
-    key = command.args.strip()
-    if HOWTO.pop(key, None) is None:
-        return await m.answer("No guide was set for that key.")
-    await _save_howto()
-    await m.answer(f"Removed the guide for <code>{esc(key)}</code>.")
-
-
-@router.message(Command("howtos"))
-async def cmd_howtos(m: Message):
-    if not is_admin(m.from_user.id):
-        return
-    if not HOWTO:
-        return await m.answer("No guides yet. Add one with /sethowto &lt;product_key&gt; &lt;text&gt;.")
-    lines = [f"• <code>{esc(k)}</code> · {len(v)} chars" for k, v in HOWTO.items()]
-    await m.answer("<b>How-to guides</b>\n" + "\n".join(lines) + "\n\nPreview: /howto &lt;key&gt; · Remove: /delhowto &lt;key&gt;")
-
-
-@router.message(Command("howto"))
-async def cmd_howto_preview(m: Message, command: CommandObject):
-    if not is_admin(m.from_user.id) or not command.args:
-        return
-    t = HOWTO.get(command.args.strip())
-    await m.answer(f"\U0001F4D6 <b>How to use</b>\n\n{t}" if t else "No guide for that key.", disable_web_page_preview=True)
 
 
 # ───────────────────────── per-product markup (admin) ─────────────────────────

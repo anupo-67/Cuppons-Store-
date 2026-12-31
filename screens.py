@@ -69,8 +69,7 @@ REG: dict[str, dict] = {
             "{tiers}\n\n"
             "{e_shop} <b>Select a quantity:</b>"
         ),
-        "buttons": {"howto": ("How to Use", "Shown only for products that have a how-to guide"),
-                    "custom": ("Custom Quantity", "Lets the buyer type any quantity"),
+        "buttons": {"custom": ("Custom Quantity", "Lets the buyer type any quantity"),
                     "alerts_on": ("Start Alerts", "Shown while the buyer's alerts are off"),
                     "alerts_off": ("Stop Alerts", "Shown while the buyer's alerts are on")},
     },
@@ -507,7 +506,7 @@ ICONS: dict[tuple, str] = {
     ("deposit_menu", "crypto"): "crypto", ("deposit_menu", "chain"): "crypto", ("deposit_manual", "support"): "support",
     ("upi_qr", "check"): "check", ("upi_qr", "cancel"): "cancel", ("upi_qr", "home"): "home",
     ("orders", "prev"): "prev", ("orders", "next"): "next", ("orders_empty", "shop"): "shop",
-    ("product", "howto"): "copy", ("order", "items"): "orders", ("order", "support"): "support",
+    ("order", "items"): "orders", ("order", "support"): "support",
     ("refer", "share"): "share", ("refer", "copy"): "copy",
     ("nav", "back"): "back", ("nav", "home"): "home",
     ("store_unavailable", "retry"): "check", ("store_unavailable_buy", "shop"): "shop",

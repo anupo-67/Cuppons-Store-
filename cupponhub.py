@@ -1,11 +1,24 @@
 """Async client for the Cuppon'sHub Reseller API v1."""
 import asyncio
 import logging
+from collections import Counter
 from decimal import Decimal
 
 import httpx
 
 log = logging.getLogger("cupponhub")
+
+
+def product_terms(raw: dict) -> tuple[str, str]:
+    """Use supplier policy text first, then its full customer-facing description."""
+    for field in ("terms", "terms_of_service", "terms_and_conditions", "tos", "product_terms",
+                  "description", "short_description", "desc"):
+        value = raw.get(field)
+        if isinstance(value, list):
+            value = "\n".join(line.strip() for line in value if isinstance(line, str) and line.strip())
+        if isinstance(value, str) and value.strip():
+            return field, value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return "missing", ""
 
 
 class APIError(Exception):
@@ -36,6 +49,7 @@ def uncertain(status):
 class CupponAPI:
     def __init__(self, api_key: str, base: str):
         self.base = base
+        self._terms_coverage = None
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(30.0, connect=10.0),
             headers={
@@ -82,6 +96,11 @@ class CupponAPI:
                     "raw": p,
                 }
             )
+        # Track coverage without logging product text, prices or credentials.
+        coverage = Counter(product_terms(p["raw"])[0] for p in out)
+        if coverage != self._terms_coverage:
+            log.info("Supplier checkout fields %s", dict(coverage))
+            self._terms_coverage = coverage
         return out
 
     async def order(self, order_id: str) -> dict:

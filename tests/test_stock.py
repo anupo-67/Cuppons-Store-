@@ -136,20 +136,15 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("terms changed", main.show.await_args.args[1])
             self.assertEqual([c.args[1] for c in db._req.await_args_list], ["/rpc/stock_list"])
 
-    async def test_description_and_existing_guide(self):
+    async def test_description_follows_actual_source(self):
         p = (await stock.catalog(self.db))[KEY]
-        with patch.dict(main.HOWTO, {KEY: "<b>Use once</b>"}):
-            text, _ = main.confirm_view({"tg_id": 321, "balance": 50}, p, 1)
-            self.assertIn("30 &lt;days&gt; &amp; support\n\n<b>Use once</b>", text)
-            p["raw"]["description"] = "Use once"
-            self.assertEqual(main.checkout_terms(p), "<b>Use once</b>")
-            p["raw"]["description"] = ""
-            self.assertEqual(main.checkout_terms(p), "<b>Use once</b>")
-        with patch.dict(main.HOWTO, {}, clear=True):
-            text, _ = main.confirm_view({"tg_id": 321, "balance": 50}, p, 1)
-            self.assertNotIn("Terms of Service", text)
-            supplier = dict(p, key="external", own=False, raw={"description": "Supplier metadata"})
-            self.assertEqual(main.checkout_terms(supplier), "")
+        text, _ = main.confirm_view({"tg_id": 321, "balance": 50}, p, 1)
+        self.assertIn("30 &lt;days&gt; &amp; support", text)
+        p["raw"]["description"] = ""
+        text, _ = main.confirm_view({"tg_id": 321, "balance": 50}, p, 1)
+        self.assertNotIn("Terms of Service", text)
+        supplier = dict(p, key="external", own=False, raw={"description": "Supplier policy"})
+        self.assertEqual(main.checkout_terms(supplier), "Supplier policy")
 
     async def test_catalog_mixed_and_local_only(self):
         other = (await demo.products())["0"]
@@ -185,13 +180,13 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         user = SimpleNamespace(id=934, first_name="Test", username="test")
         cb = SimpleNamespace(from_user=user, answer=AsyncMock(), bot=AsyncMock())
         with patch.multiple(main, db=self.db, show=AsyncMock(), track=Mock(), spawn=close_task), \
-                patch.dict(main.HOWTO, {KEY: "<b>Use once</b>"}), patch.object(main.C, "WELCOME_FX", True):
+                patch.object(main.C, "WELCOME_FX", True):
             cb.data = main.quote_button(user.id, p, 1, PRICE)
             await main.cb_buy(cb, {"balance": 10})
             cb.bot.send_message.assert_awaited_once()
             delivery = cb.bot.send_message.await_args
             self.assertIn("A1|x &amp; &lt;test&gt;", delivery.args[1])
-            self.assertNotIn("Use once", delivery.args[1])
+            self.assertNotIn("30 &lt;days&gt;", delivery.args[1])
             button = delivery.kwargs["reply_markup"].inline_keyboard[0][0]
             self.assertEqual(button.text, "Details")
             self.assertLessEqual(len(button.callback_data.encode()), 64)
@@ -212,7 +207,7 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         cb = SimpleNamespace(from_user=SimpleNamespace(id=321), answer=AsyncMock(), bot=AsyncMock(), data="of:CH1")
         self.db.get_order.return_value = dict(order_id="CH1", tg_id=321, product_key=KEY, status="completed",
                                               product_name="Test", items=[ENTRY] * 11)
-        with patch.object(main, "db", self.db), patch.dict(main.HOWTO, {}, clear=True):
+        with patch.object(main, "db", self.db):
             await main.cb_order_file(cb)
             cb.bot.send_message.assert_not_awaited()
             cb.bot.send_document.assert_awaited_once()
@@ -224,7 +219,9 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_supplier_details_require_completed_order_and_owner(self):
         cb = SimpleNamespace(from_user=SimpleNamespace(id=321), answer=AsyncMock(), bot=AsyncMock())
-        with patch.object(main, "db", self.db), patch.dict(main.HOWTO, {"external": "Guide"}, clear=True):
+        api_products = {"external": {"key": "external", "raw": {"terms": "API policy"}}}
+        with patch.object(main, "db", self.db), patch.object(main.C, "CUPPON_API_KEY", "test"), \
+                patch.object(main, "_supplier_products", AsyncMock(return_value=api_products)):
             await main.deliver(cb.bot, 321, "CH1", "Test", ["code"], fx=False, key="external")
             cb.bot.send_message.assert_awaited_once()
             cb.data = cb.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
@@ -235,8 +232,8 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
             cb.bot.send_message.assert_awaited_once()
             self.db.get_order.return_value["status"] = "completed"
             await main.cb_delivery_details(cb)
-            self.assertIn("Guide", cb.bot.send_message.await_args.args[1])
-            main.HOWTO.clear()
+            self.assertIn("API policy", cb.bot.send_message.await_args.args[1])
+            api_products.clear()
             await main.cb_delivery_details(cb)
             self.assertEqual(cb.bot.send_message.await_count, 2)
             await main.deliver(cb.bot, 321, "CH2", "Test", ["code"], fx=False, key="external")

@@ -19,7 +19,7 @@ class ProductButtons(unittest.IsolatedAsyncioTestCase):
         self.catalog = {}
         self.enterContext(patch.multiple(main, get_products=AsyncMock(return_value=self.catalog),
                                          show=AsyncMock(), ask=AsyncMock(), track=Mock(), db=AsyncMock(),
-                                         render_product=AsyncMock(), HOWTO={}, ALERTS_OFF={}, _quotes={}))
+                                         render_product=AsyncMock(), ALERTS_OFF={}, _quotes={}))
 
     def add(self, key):
         p = dict(key=key, name=NAME, stock=500, max=500, price=Decimal("1.20"), raw={})
@@ -52,11 +52,11 @@ class ProductButtons(unittest.IsolatedAsyncioTestCase):
             await main.cb_product_qty(self.cb, self.state)
             main.render_product.assert_awaited_with(self.cb, p, 123, qty, user=None)
 
-    async def test_multibyte_key_guides_custom_quantity_and_alerts(self):
+    async def test_multibyte_key_terms_custom_quantity_and_alerts(self):
         key = "plan:" + "🎁" * 18
         self.add(key + "2")
         p = self.add(key)
-        main.HOWTO[key] = "Use once."
+        p["raw"]["terms"] = "Use once."
         shop = main.shop_item_btn(p, True).callback_data
         self.assertLessEqual(len(shop.encode()), 64)
         for sid, extra in (("alert_new", {}), ("alert_stock", {"added": 1, "total": 500})):
@@ -69,8 +69,9 @@ class ProductButtons(unittest.IsolatedAsyncioTestCase):
         await main.cb_custom_qty(self.cb, self.state)
         self.assertEqual(main.ask.await_args.kwargs["key"], key)
         self.assertEqual(main.ask.await_args.args[4], shop)
-        self.cb.data = next(b.callback_data for b in buttons if b.callback_data.startswith("hu"))
-        await main.cb_howto_user(self.cb)
+        self.assertFalse(any(b.callback_data.startswith("hu") for b in buttons))
+        self.cb.data = next(b.callback_data for b in buttons if b.callback_data.startswith("q"))
+        await main.cb_qty(self.cb, self.user, self.state)
         self.assertIn("Use once.", main.show.await_args.args[1])
         self.buttons(main.show.await_args.args[2])
         self.cb.data = next(b.callback_data for b in buttons if b.callback_data.startswith("pal"))
