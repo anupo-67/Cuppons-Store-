@@ -2277,7 +2277,7 @@ async def bp_alert(bot: Bot, e: Exception):
             await notify_admins(bot, f"{E('warning')} <b>Binance Pay check failed</b>\n<code>{esc(BP_STAT['err'])}</code>\n{bp_hint(BP_STAT['err'])}")
 
 
-BP_QUICK_AMOUNTS = (2, 4, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100)
+BP_QUICK_AMOUNTS = (2, 5, 10, 20)
 
 
 def bp_quick_amounts():
@@ -2286,33 +2286,31 @@ def bp_quick_amounts():
 
 
 def bp_amount_view():
-    chips = [btn(f"${a}", f"bpa:{a}", icon="none") for a in bp_quick_amounts()]
-    rows = [chips[i:i + 3] for i in range(0, len(chips), 3)]
-    rows.append([btn("Custom amount", "bpc", icon="money")])
-    rows.append(nav("dep"))
-    prompt = "Choose an amount in USDT or enter a custom amount." if chips else "Enter a custom amount in USDT."
-    text = (f"{E('pay')} <b>Add funds · Binance Pay</b>\n\n{prompt}\n\n"
-            f"<blockquote>Minimum  <b>{money(C.MIN_DEPOSIT_BINANCE)} USDT</b>\n"
-            f"Maximum  <b>{money(C.MAX_DEPOSIT_BINANCE)} USDT</b></blockquote>")
+    amounts = bp_quick_amounts()
+    rows = [[btn(f"+${a}", f"bpa:{a}", "success", icon="none") for a in amounts if a != 20]]
+    if 20 in amounts:
+        rows.append([btn("+$20", "bpa:20", "primary", icon="none")])
+    rows.append([btn("Back to Wallet", "wallet", "primary", icon="back")])
+    prompt = "Tap a preset or type the exact USDT amount." if amounts else "Type the exact USDT amount."
+    text = S.render("binance_amount", C.BOT_NAME, prompt=prompt,
+                    min=money(C.MIN_DEPOSIT_BINANCE), max=money(C.MAX_DEPOSIT_BINANCE))
     return text, kb(*rows)
 
 
-@router.callback_query(F.data == "bp")
-async def cb_bp(cb: CallbackQuery, state: FSMContext):
+async def bp_prompt(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    if not bp_enabled():
-        return await cb.answer("Binance Pay is unavailable.", show_alert=True)
-    await cb.answer()
+    await state.set_state(BpAmtState.waiting)
+    msg = cb.message
+    await state.update_data(ref=(msg.chat.id, msg.message_id, bool(msg.photo)))
     await show(cb, *bp_amount_view(), photo=KEEP)
 
 
-@router.callback_query(F.data == "bpc")
-async def cb_bp_custom(cb: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data.in_({"bp", "bpc"}))  # bpc is the old Custom amount button
+async def cb_bp(cb: CallbackQuery, state: FSMContext):
     if not bp_enabled():
         return await cb.answer("Binance Pay is unavailable.", show_alert=True)
     await cb.answer()
-    await ask(cb, state, BpAmtState.waiting,
-              S.render("binance_amount", C.BOT_NAME, min=money(C.MIN_DEPOSIT_BINANCE), max=money(C.MAX_DEPOSIT_BINANCE)), "bp")
+    await bp_prompt(cb, state)
 
 
 @router.callback_query(F.data.startswith("bpa:"))
@@ -2322,7 +2320,7 @@ async def cb_bp_quick(cb: CallbackQuery, state: FSMContext):
     amount = cb.data[4:]
     if amount not in {str(a) for a in bp_quick_amounts()}:
         await cb.answer("Please select an available amount.", show_alert=True)
-        return await show(cb, *bp_amount_view(), photo=KEEP)
+        return await bp_prompt(cb, state)
     await cb.answer()
     await state.clear()
     msg = cb.message
@@ -2331,20 +2329,18 @@ async def cb_bp_quick(cb: CallbackQuery, state: FSMContext):
 
 @router.message(BpAmtState.waiting)
 async def msg_bp_amount(m: Message, state: FSMContext):
-    try:
-        base = Decimal((m.text or "").strip().replace(",", ".").lstrip("$").replace("USDT", "").strip())
-    except Exception:
-        base = None
-    bad = f"Send a number from {money(C.MIN_DEPOSIT_BINANCE)} to {money(C.MAX_DEPOSIT_BINANCE)}."
-    if base is None or not base.is_finite():
-        return await retry_prompt(m, state, bad)
-    base = base.quantize(SIX, rounding=ROUND_DOWN)
-    if not (C.MIN_DEPOSIT_BINANCE <= base <= C.MAX_DEPOSIT_BINANCE):
-        return await retry_prompt(m, state, bad)
     d = await state.get_data()
-    await state.clear()
     with suppress(Exception):
         await m.delete()
+    try:
+        base = Decimal((m.text or "").strip().replace(",", ".").lstrip("$").replace("USDT", "").strip())
+        base = base.quantize(SIX, rounding=ROUND_DOWN)
+    except ArithmeticError:
+        base = None
+    if base is None or not base.is_finite() or not (C.MIN_DEPOSIT_BINANCE <= base <= C.MAX_DEPOSIT_BINANCE):
+        text, mk = bp_amount_view()
+        return await _out(m, d.get("ref"), f"{E('warning')} Enter a valid amount within the limits.\n\n{text}", mk)
+    await state.clear()
     await bp_instructions(m, base, d.get("ref"))
 
 

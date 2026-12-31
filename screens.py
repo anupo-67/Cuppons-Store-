@@ -269,8 +269,11 @@ REG: dict[str, dict] = {
                     "chain": ("Crypto", "Crypto button 2 (Binance wallet)")},
     },
     "binance_amount": {
-        "title": "Binance Pay amount (prompt)", "group": "Wallet", "vars": {"min": "minimum USDT", "max": "maximum USDT"},
-        "text": "{e_pay} <b>Binance Pay Wallet Deposit</b>\n\nSend the exact USDT amount you want to add.\n\n<blockquote>Minimum: <b>{min} USDT</b>\nMaximum: <b>{max} USDT</b></blockquote>\n\nExample: <code>25.5</code>\nSend /cancel to stop.", "buttons": {},
+        "title": "Binance Pay amount (prompt)", "group": "Wallet",
+        "vars": {"min": "minimum USDT", "max": "maximum USDT", "prompt": "Preset and typing instructions"},
+        "text": ("{e_money} <b>Binance Pay Wallet Deposit</b>\n\n{prompt}\n\n"
+                 "Minimum <b>{min} USDT</b> · Maximum <b>{max} USDT</b>\n\nSend /cancel to stop."),
+        "buttons": {},
     },
     "binance_pay": {
         "title": "Binance Pay instructions", "group": "Wallet", "vars": {"payid": "your Binance Pay ID", "amount": "amount in USDT"},
