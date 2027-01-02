@@ -376,6 +376,9 @@ h2{font-size:17px;font-weight:690;letter-spacing:-.03em}
  .dash-tools{gap:8px;font-size:12.5px}
  .dash-tools select,.dash-tools .btn{height:36px;min-height:36px;padding-right:6px}
  .dash-tools .btn{width:36px;padding:0}
+ .dash-tools .ref-link{width:auto;padding-inline:10px}
+ .row.ref-filters{gap:5px}
+ .ref-filters .btn.s{padding-inline:7px;font-size:12px}
  .dash-tools .btn span,.dash-tools label svg{display:none}
  .dash-tools select{padding-left:8px}
  .metrics{grid-template-columns:1.3fr .8fr 1fr;gap:14px 8px;margin-bottom:18px}
