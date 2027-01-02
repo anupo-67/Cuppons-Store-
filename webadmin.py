@@ -27,6 +27,7 @@ from aiohttp import web
 
 import config as C
 import admin_deposits as D
+import admin_referrals as referrals
 import broadcasts
 from product_alerts import ProductAlerts
 import stock
@@ -92,7 +93,7 @@ except OSError:
 
 def ui_files(prefix):
     return (f'<link rel="icon" href="{prefix}/ui/mark.svg">'
-            f'<link rel="stylesheet" href="{prefix}/ui/admin.css?v=prices67">'
+            f'<link rel="stylesheet" href="{prefix}/ui/admin.css?v=referrals">'
             f'<script src="{prefix}/ui/admin.js?v=prices67" defer></script>')
 
 
@@ -526,22 +527,118 @@ async def user_analytics(db, days):
         return '<p class="mu">User analytics are temporarily unavailable.</p>'
 
 
+def referral_link(x, uid, text):
+    return f'<a href="{x.p}/referrals?owner={uid}">{text}</a>'
+
+
+def guest_table(x, guests, people):
+    rows = []
+    for guest in guests:
+        profile = people.get(guest.uid, {})
+        name = person(profile.get("first_name") or guest.uid,
+                      "@" + e(profile["username"]) if profile.get("username") else "", guest.uid)
+        colour = {"Verified": "ok", "Pending": "warn", "Revoked": "bad"}.get(guest.status, "")
+        rows.append([f'<a href="{x.p}/users/{guest.uid}">{name}</a>', f'<code>{guest.uid}</code>',
+                     f'<span class="pill {colour}">{guest.status}</span>', when(guest.joined),
+                     credit_usdt(guest.amount) if guest.amount is not None else "—"])
+    return table(["Invited user", "Telegram ID", "Status", "Joined (UTC)", "Original credit"], rows,
+                 "No matching referrals.")
+
+
+def referral_totals(guests):
+    counts = referrals.summary(guests)
+    return " · ".join([f"<b>{len(guests):,}</b> total"] +
+                      [f"<b>{counts[state]:,}</b> {state.lower()}" for state in referrals.STATES])
+
+
+async def r_referrals(x, owner, pg, status):
+    back = f'<a href="{x.p}/users">‹ Users</a>'
+    start = pg * PAGE
+    try:
+        groups = await referrals.load(x.db, [owner] if owner is not None else None)
+        if owner is None:
+            ranked = referrals.ranked(groups)
+            ids = ranked[start:start + PAGE]
+            people = await referrals.profiles(x.db, ids)
+            rows = []
+            for uid in ids:
+                counts = referrals.summary(groups[uid])
+                title = person(referrals.label(people.get(uid, {}), uid), str(uid), uid)
+                rows.append([referral_link(x, uid, title), referral_link(x, uid, f"<b>{len(groups[uid]):,}</b> ›"),
+                             *(f"{counts[state]:,}" for state in referrals.STATES)])
+            total = sum(map(len, groups.values()))
+            owners = "1 referrer" if len(ranked) == 1 else f"{len(ranked):,} referrers"
+            invites = "1 invitation" if total == 1 else f"{total:,} invitations"
+            return (head("Referrals", f"{back} · {owners} · {invites}")
+                    + '<p class="mu">Open a referrer to see who joined. Legacy signups have no verification record.</p>'
+                    + table(["Referrer", "Total", *referrals.STATES], rows, "No referrals yet.")
+                    + pager(f"{x.p}/referrals", pg, start + PAGE < len(ranked)))
+        guests = groups.get(owner, [])
+        if status not in referrals.STATES:
+            status = ""
+        selected = [g for g in guests if not status or g.status == status]
+        visible = selected[start:start + PAGE]
+        people = await referrals.profiles(x.db, [owner] + [g.uid for g in visible])
+        name = e(referrals.label(people.get(owner, {}), owner))
+        sub = (f'<a href="{x.p}/referrals">‹ Referrals</a> · '
+               f'<a href="{x.p}/users/{owner}">{name} · {owner}</a>')
+        filters = "".join(f'<a class="btn s{"" if status == state else " g"}" '
+                          f'href="{x.p}/referrals?owner={owner}&amp;status={state}">{state or "All"}</a>'
+                          for state in ("", *referrals.STATES))
+        return (head("Invited users", sub) + f'<p>{referral_totals(guests)}</p><div class="row ref-filters">{filters}</div>'
+                + guest_table(x, visible, people)
+                + pager(f"{x.p}/referrals", pg, start + PAGE < len(selected), f"&amp;owner={owner}&amp;status={status}"))
+    except referrals.READ_ERRORS:
+        return head("Referrals", back) + '<p class="mu">Referral records are temporarily unavailable.</p>'
+
+
+async def user_referrals(x, u):
+    uid = u["tg_id"]
+    sponsor = referrals.owner(u)
+    try:
+        guests = (await referrals.load(x.db, [uid])).get(uid, [])
+        ids = [g.uid for g in guests[:5]] + ([sponsor] if sponsor else [])
+        people = await referrals.profiles(x.db, ids)
+    except referrals.READ_ERRORS:
+        return kpi("Verified invites", "—", "Report unavailable"), "", ""
+    source = ""
+    if sponsor:
+        name = e(referrals.label(people.get(sponsor, {}), sponsor))
+        if name != str(sponsor):
+            name += f" ({sponsor})"
+        source = f' · Referred by <a href="{x.p}/users/{sponsor}">{name}</a>'
+    verified = sum(g.status == "Verified" for g in guests)
+    earned = sum(g.amount or 0 for g in guests)
+    card = kpi("Verified invites", verified, referral_link(x, uid, f"{len(guests)} total") + " · earned " + credit_usdt(earned))
+    detail = ""
+    if guests:
+        detail = (f'<div class="dep-caption"><h2>Referrals</h2>{referral_link(x, uid, "View all ›")}</div>'
+                  f'<p>{referral_totals(guests)}</p>' + guest_table(x, guests[:5], people))
+    return card, source, detail
+
+
 async def r_users(x, q="", pg=0, banned="", days=14):
     flt = {"1": True, "0": False}.get(banned)
     rows_, analytics = await asyncio.gather(
         x.db.search_users(q, PAGE + 1, pg * PAGE, flt), user_analytics(x.db, days))
-    period = (f'<div class="dash-tools"><form method="get"><input type="hidden" name="q" value="{e(q)}">'
+    try:
+        groups = await referrals.load(x.db, {u["tg_id"] for u in rows_[:PAGE]})
+    except referrals.READ_ERRORS:
+        groups = None
+    period = (f'<div class="dash-tools"><a class="btn g s ref-link" href="{x.p}/referrals">Referrals</a>'
+              f'<form method="get"><input type="hidden" name="q" value="{e(q)}">'
               f'<input type="hidden" name="banned" value="{e(banned)}">{day_picker(days)}</form></div>')
     more = len(rows_) > PAGE
     rows = [[f'<a href="{x.p}/users/{u["tg_id"]}">{person(u["first_name"] or u["tg_id"], ("@" + e(u["username"])) if u["username"] else "no username", u["tg_id"])}</a>',
              f'<code>{u["tg_id"]}</code>', both(u["balance"], up=False), rs(u["total_spent"]),
-             '<span class="pill bad">Banned</span>' if u["is_banned"] else '<span class="pill ok">Active</span>', when(u["created_at"])]
+             '<span class="pill bad">Banned</span>' if u["is_banned"] else '<span class="pill ok">Active</span>', when(u["created_at"]),
+             referral_link(x, u["tg_id"], f'{len(groups.get(u["tg_id"], [])):,} ›') if groups is not None else "—"]
             for u in rows_[:PAGE]]
     form = (f'<form class="toolbar" method="get"><div class="search">{ic("search")}<input name="q" value="{e(q)}" placeholder="Search by ID, @username or name"></div>'
             f'<input type="hidden" name="days" value="{days}"><select name="banned" aria-label="Account status"><option value="">All users</option><option value="1"{" selected" if banned=="1" else ""}>Banned</option>'
             f'<option value="0"{" selected" if banned=="0" else ""}>Active</option></select><button class="btn">Search</button>'
             + (f'<a href="{x.p}/users?days={days}">Reset</a>' if q or banned else "") + '</form>')
-    return (head("Users", "All accounts · Daily signups in UTC", period) + analytics + form + table(["User", "Telegram ID", "Balance", "Total spent", "Status", "Joined"], rows, "No users found", "users-list")
+    return (head("Users", "All accounts · Daily signups in UTC", period) + analytics + form + table(["User", "Telegram ID", "Balance", "Total spent", "Status", "Joined", "Referrals"], rows, "No users found", "users-list")
             + pager(f"{x.p}/users", pg, more, "&amp;" + e(urlencode({"q": q, "banned": banned, "days": days}))))
 
 
@@ -549,8 +646,8 @@ async def r_user(x, uid: int):
     u = await x.db.get_user(uid)
     if not u:
         return head("User not found", f'<a href="{x.p}/users">‹ Back to users</a>')
-    orders = await x.db.list_orders(uid, 10, 0)
-    refs = await x.db._req("POST", "/rpc/invite_stats", body={"p_owner": uid})
+    orders, (ref_card, source, detail) = await asyncio.gather(
+        x.db.list_orders(uid, 10, 0), user_referrals(x, u))
     orows = [[f'<a href="{x.p}/orders?q={e(o["order_id"])}"><code>{e(o["order_id"])}</code></a>', e(o["product_name"]), o["quantity"], status_pill(o["status"]),
               rs(o["charged"] if o["charged"] is not None else (o["held"] or 0)), when(o["created_at"])] for o in orders]
     ban = (f'<form method="post" action="{x.p}/users/{uid}/ban" style="margin:0" onsubmit="return confirm(\'{"Unban" if u["is_banned"] else "Ban"} this user?\')">{hidden(x.csrf, ban="0" if u["is_banned"] else "1")}'
@@ -580,12 +677,12 @@ async def r_user(x, uid: int):
     hist = f'<h2>Wallet adjustments</h2>{table(["When", "Type", "Amount and reason", "By"], hrows, "No manual adjustments yet")}'
     cards = (f'<div class="grid">{kpi("Wallet balance", inr_only(u["balance"], up=False), e(usdt(u["balance"])) + " available to spend")}'
              f'{kpi("Total spent", inr_only(u["total_spent"]), e(usdt(u["total_spent"])) + " lifetime purchases")}'
-             f'{kpi("Verified invites", refs["verified"], "earned " + e(credit_usdt(refs["earned"])))}'
+             f'{ref_card}'
              f'{kpi("Joined", str(u["created_at"] or "")[:10] or "—", "last seen " + when(u["last_seen"]))}</div>')
     badge = '<span class="pill bad">Banned</span>' if u["is_banned"] else '<span class="pill ok">Active</span>'
     name = e(u["first_name"] or u["tg_id"])
     sub = (f'<a href="{x.p}/users">‹ Users</a> · ID <code>{u["tg_id"]}</code> · {("@" + e(u["username"])) if u["username"] else "no username"}'
-           f'{" · referred by <code>" + str(u["referred_by"]) + "</code>" if u.get("referred_by") else ""}')
+           f'{source}')
     credits = await optional_deposits(D.Report.load(x.db, {"uid": str(uid), "view": "payments", "status": "credited"}))
     activity = (f'<div class="dep-caption"><h2>Deposits · {credits.count} credits</h2>'
                 f'<a class="btn g s" href="{deposit_url(x, view="payments", uid=uid)}">All transactions {ic("arrow")}</a></div>'
@@ -596,7 +693,7 @@ async def r_user(x, uid: int):
     prices = f'<a class="btn" href="{x.p}/users/{uid}/prices">Special prices · {summary}</a>'
     return (head(f'<span class="av" style="{avatar_bg(uid)};width:44px;height:44px;font-size:16px">{initials(u["first_name"] or uid)}</span>{name} {badge}', sub,
                  f'<div class="row">{prices}{ban}</div>')
-            + cards + activity + f'<div style="margin-top:14px">{bal}</div>{msg}{hist}<h2>Recent orders</h2>{table(["Order", "Product", "Qty", "Status", "Amount", "Date"], orows, "No orders yet")}')
+            + cards + detail + activity + f'<div style="margin-top:14px">{bal}</div>{msg}{hist}<h2>Recent orders</h2>{table(["Order", "Product", "Qty", "Status", "Amount", "Date"], orows, "No orders yet")}')
 
 
 async def _account_floors(x, products):
@@ -1896,6 +1993,13 @@ def setup(app: web.Application, ctx):
                 "Content-Disposition": f'attachment; filename="sales-{series[-1]["day"]}-{window}.csv"'})
         return render(request, x, "Dashboard", await r_dashboard(x, days, rank), "")
 
+    async def h_referrals(request, x, form):
+        raw = request.query.get("owner", "")
+        if raw and not re.fullmatch(r"-?[0-9]{1,18}", raw):
+            raise web.HTTPBadRequest()
+        body = await r_referrals(x, int(raw) if raw else None, pgn(request), request.query.get("status", ""))
+        return render(request, x, "Referrals", body, "users")
+
     async def h_users(request, x, form):
         return render(request, x, "Users", await r_users(x, request.query.get("q", ""), pgn(request), request.query.get("banned", ""),
                                                          reporting_days(request)), "users")
@@ -2317,7 +2421,7 @@ def setup(app: web.Application, ctx):
     R.add_post(P + "/login", login_post)
     R.add_post(P + "/logout", authed(logout))
     R.add_post(P + "/source/upload", authed(p_source_upload, upload=True))
-    for path, fn in [("", h_dash), ("/", h_dash), ("/users", h_users), ("/users/{uid}", h_user), ("/users/{uid}/prices", user_prices), ("/orders", h_orders), ("/deposits", h_deposits),
+    for path, fn in [("", h_dash), ("/", h_dash), ("/users", h_users), ("/referrals", h_referrals), ("/users/{uid}", h_user), ("/users/{uid}/prices", user_prices), ("/orders", h_orders), ("/deposits", h_deposits),
                      ("/source", h_source), ("/inventory", h_inventory), ("/pricing", h_pricing), ("/settings", h_settings), ("/screens", h_screens), ("/screens/{sid}", h_screens), ("/promos", h_promos),
                      ("/broadcast", h_broadcast), ("/broadcast/alerts", h_product_alerts), ("/audit", h_audit)]:
         R.add_get(P + path, authed(fn))
